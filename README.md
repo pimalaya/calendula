@@ -225,6 +225,16 @@ gcal.auth.token.command = ["ortie", "token", "show", "-a", "google"]
 calendar.default = "example@gmail.com"
 ```
 
+Or Google's CalDAV, with the same token: it takes the full `calendar` scope, which Ortie's Google account asks. The primary calendar's CalDAV id is `events`.
+
+```toml
+[accounts.google-caldav]
+
+caldav.server = "https://apidata.googleusercontent.com/caldav/v2/"
+caldav.auth.bearer.token.command = ["ortie", "token", "show", "-a", "google"]
+calendar.default = "events"
+```
+
 ### Microsoft
 
 Microsoft serves calendars over Microsoft Graph alone, with a token from Ortie's Graph account.
