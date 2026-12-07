@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Added a warning when the `.well-known/caldav` probe of a bare `caldav.server` moves the DAV root to another origin, which then receives the credential: the warning names both origins.
+
 ### Changed
 
 - Changed the minimum Rust version to 1.92.
