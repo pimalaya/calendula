@@ -7,7 +7,7 @@ use std::fmt;
 
 use anyhow::Result;
 use clap::Parser;
-use io_gcal::v3::rest::acl::list::GcalAclListParams;
+use io_gcal::v3::rest::acl::list::GcalAclRuleListParams;
 use pimalaya_cli::{columns::Columns, printer::Printer, sanitize};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -33,7 +33,7 @@ pub struct GcalAclListCommand {
 impl GcalAclListCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: GcalClient) -> Result<()> {
         let calendar_id = client.account.calendar_id(self.calendar_id)?;
-        let params = GcalAclListParams::default();
+        let params = GcalAclRuleListParams::default();
         let rules = client.raw_items(&["calendars", &calendar_id, "acl"], &params)?;
 
         printer.out(GcalAclListOutput { rules })

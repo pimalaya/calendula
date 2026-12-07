@@ -7,8 +7,9 @@ use std::fmt;
 
 use anyhow::Result;
 use clap::Parser;
-use io_webdav::rfc6578::sync_collection::{
-    WebdavSyncChange, WebdavSyncCollectionOptions, WebdavSyncDelta,
+use io_webdav::{
+    client::WebdavClient as _,
+    rfc6578::sync_collection::{WebdavSyncChange, WebdavSyncCollectionOptions, WebdavSyncDelta},
 };
 use pimalaya_cli::{columns::Columns, error::ItemErrors, printer::Printer, sanitize};
 use schemars::JsonSchema;
@@ -52,7 +53,7 @@ impl CaldavReportSyncCommand {
         let opts = WebdavSyncCollectionOptions {
             fallback: self.fallback,
         };
-        let delta = client.sync_items(&self.calendar_id, self.sync_token.as_deref(), opts)?;
+        let delta = client.item_sync(&self.calendar_id, self.sync_token.as_deref(), opts)?;
         let output = CaldavReportSyncOutput::new(delta);
 
         printer.out(&output)?;
@@ -156,39 +157,19 @@ impl fmt::Display for CaldavReportSyncOutput {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fmt,
-        io::{Cursor, Read, Result as IoResult, Write},
-    };
+    use std::fmt;
 
     use anyhow::Result;
-    use io_webdav::{client::WebdavClientStd, rfc4918::WebdavAuth};
     use pimalaya_cli::{error::PartialOutcome, output::Bytes, printer::Printer};
     use serde::Serialize;
     use serde_json::{Value, json};
     use url::Url;
 
     use super::CaldavReportSyncCommand;
-    use crate::caldav::client::CaldavClient;
-
-    /// A server answering one canned HTTP response, whatever it is sent.
-    struct Canned(Cursor<Vec<u8>>);
-
-    impl Read for Canned {
-        fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
-            self.0.read(buf)
-        }
-    }
-
-    impl Write for Canned {
-        fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> IoResult<()> {
-            Ok(())
-        }
-    }
+    use crate::{
+        caldav::client::{CaldavClient, CaldavHost},
+        http_script::Script,
+    };
 
     /// A printer keeping what it was handed, as JSON.
     #[derive(Default)]
@@ -233,10 +214,10 @@ mod tests {
              Content-Length: {}\r\n\r\n{DELTA}",
             DELTA.len()
         );
-        let home = Url::parse("https://dav.example.org/calendars/me/").unwrap();
-        let stream = Canned(Cursor::new(response.into_bytes()));
-        let mut inner = WebdavClientStd::new(stream, WebdavAuth::None, home.clone());
-        inner.calendar_home_set = Some(home);
+        let base = Url::parse("https://dav.example.org/").unwrap();
+        let home = base.join("/calendars/me/").unwrap();
+        let (script, _) = Script::new([response.into_bytes()]);
+        let inner = CaldavHost::from_parts(script, base, Some(home));
 
         let command = CaldavReportSyncCommand {
             calendar_id: String::from("cal"),

@@ -1,27 +1,28 @@
 //! # CalDAV client
 //!
-//! calendula's wrapper around [`io_webdav`]'s std client. Builds a
-//! connected client from a [`CaldavConfig`], leaving its discovery
-//! caches populated so a command runs no extra round-trip.
+//! calendula's HTTP host serving CalDAV, built from a [`CaldavConfig`]:
+//! the host implements io-webdav's [`WebdavClient`] over the
+//! [`WebdavContext`] it holds, its discovery caches populated so a command
+//! runs no extra round-trip.
 
 use std::{
-    io::{Read, Write},
     ops::{Deref, DerefMut},
     path::PathBuf,
+    pin::pin,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
+use io_free::io::Io;
 use io_http::{
-    coroutine::{HttpCoroutine, HttpCoroutineState, HttpYield},
+    coroutine::{Http, HttpSendParams},
     rfc6750::bearer::HttpAuthBearer,
     rfc7617::basic::HttpAuthBasic,
-    rfc8615::well_known::{Http11WellKnown, Http11WellKnownOutput},
-    rfc9110::request::HttpRequest,
+    rfc8615::well_known::{http_well_known, http_well_known_request},
 };
 use io_webdav::{
-    client::{WebdavClientStd, WebdavClientStdConnectOptions, WebdavClientStdError},
+    client::{WebdavClient, WebdavClientError, WebdavContext},
     rfc4918::{
-        WebdavAuth, WebdavIdError, check_collection_id, check_resource_id,
+        WebdavIdError, check_collection_id, check_resource_id,
         follow_redirects::WebdavFollowRedirectsError, send::WebdavSendError,
     },
     rfc6578::sync_collection::WebdavSyncCollectionError,
@@ -29,34 +30,69 @@ use io_webdav::{
 use log::warn;
 use pimalaya_cli::error::with_code;
 use pimalaya_config::secret::SecretResolver;
-use pimalaya_stream::{
-    proxy::Proxy,
-    stream::{Stream, TlsConnectOptions},
-    tls::Tls,
-};
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
 use crate::{
     cli::resolve_account,
     config::{CaldavAuthConfig, CaldavConfig, ProxyConfig, default_caldav_alpn, parse_url},
     error::{ErrorCode, recoded},
+    http::HttpHost,
 };
 
-/// A connected CalDAV client, for the protocol-specific subcommands.
+/// calendula's HTTP host serving CalDAV.
+pub type CaldavHost = HttpHost<WebdavContext>;
+
+impl WebdavClient for CaldavHost {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, WebdavClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        WebdavClientError: From<E>,
+    {
+        let coroutine = pin!(coroutine);
+        Ok(self.pump(coroutine)?)
+    }
+
+    fn context(&self) -> &WebdavContext {
+        &self.context
+    }
+
+    fn context_mut(&mut self) -> &mut WebdavContext {
+        &mut self.context
+    }
+}
+
+#[cfg(test)]
+impl CaldavHost {
+    /// A host over `script` addressing `base_url`, its home set `home`
+    /// when given, sending no credential.
+    pub fn from_parts(
+        script: crate::http_script::Script,
+        base_url: Url,
+        home: Option<Url>,
+    ) -> Self {
+        let mut context = WebdavContext::new(base_url, None);
+        context.calendar_home_set = home;
+        Self::scripted(script, context)
+    }
+}
+
+/// A CalDAV client, for the protocol-specific subcommands.
+///
+/// Derefs to calendula's CalDAV host.
 pub struct CaldavClient {
-    inner: WebdavClientStd,
+    inner: CaldavHost,
 }
 
 impl CaldavClient {
-    /// Wraps an already-connected client.
-    pub fn new(inner: WebdavClientStd) -> Self {
+    /// Wraps a CalDAV host.
+    pub fn new(inner: CaldavHost) -> Self {
         Self { inner }
     }
 }
 
 impl Deref for CaldavClient {
-    type Target = WebdavClientStd;
+    type Target = CaldavHost;
 
     fn deref(&self) -> &Self::Target {
         &self.inner
@@ -69,26 +105,27 @@ impl DerefMut for CaldavClient {
     }
 }
 
-/// Opens a connected CalDAV client and walks the discovery chain,
-/// resolving the credential through `resolver` so a command another
-/// backend of the same account names too is spawned once.
+/// Opens a CalDAV host and walks the discovery chain, resolving the
+/// credential through `resolver` so a command another backend of the same
+/// account names too is spawned once.
 ///
 /// Follows whichever route the config sets: `home` pins the home-set
 /// and skips discovery, `server` names the context root the principal
 /// walk starts from.
-pub fn connect(config: &CaldavConfig, resolver: &mut SecretResolver) -> Result<WebdavClientStd> {
+pub fn connect(config: &CaldavConfig, resolver: &mut SecretResolver) -> Result<CaldavHost> {
     let mut client = open(config, resolver)?;
     discover(&mut client, config)?;
     Ok(client)
 }
 
-/// Opens a CalDAV client on the route `config` names, resolving the
+/// Opens a CalDAV host on the route `config` names, resolving the
 /// credential through `resolver`, its discovery left to [`discover`].
-pub(crate) fn open(
-    config: &CaldavConfig,
-    resolver: &mut SecretResolver,
-) -> Result<WebdavClientStd> {
-    let auth = build_auth(&config.auth, resolver)?;
+///
+/// A `home` sends nothing yet, the host connecting at its first request;
+/// a bare `https` origin `server` is probed for its `.well-known/caldav`
+/// context root first.
+pub(crate) fn open(config: &CaldavConfig, resolver: &mut SecretResolver) -> Result<CaldavHost> {
+    let http_auth = build_auth(&config.auth, resolver)?;
     let tls = build_tls(config);
     let proxy = ProxyConfig::resolve(config.proxy.clone(), resolver)?;
 
@@ -97,8 +134,8 @@ pub(crate) fn open(
     }
 
     if let Some(home) = &config.home {
-        let opts = WebdavClientStdConnectOptions { tls, proxy };
-        return Ok(WebdavClientStd::connect(home, auth, opts)?);
+        let context = WebdavContext::new(home.clone(), http_auth);
+        return Ok(CaldavHost::new(tls, proxy, context));
     }
 
     let server = config
@@ -106,24 +143,22 @@ pub(crate) fn open(
         .as_ref()
         .ok_or_else(|| anyhow!("CalDAV config needs `server` or `home`"))?;
     let server = parse_server(server)?;
+    let context = WebdavContext::new(server.clone(), http_auth);
+    let mut host = CaldavHost::new(tls, proxy, context);
 
-    let server = match server.path() {
-        "" | "/" if server.scheme() == "https" => {
-            probe_caldav_context_root(&server, &tls, &proxy).unwrap_or(server)
-        }
-        _ => server,
-    };
+    if matches!(server.path(), "" | "/") && server.scheme() == "https" {
+        probe_caldav_context_root(&mut host, &server);
+    }
 
-    let opts = WebdavClientStdConnectOptions { tls, proxy };
-    Ok(WebdavClientStd::connect(&server, auth, opts)?)
+    Ok(host)
 }
 
 /// Fills the discovery cache of `client`, opened on the route `config`
 /// names: a `home` pins the home-set, a `server` resolves it through the
 /// principal walk.
-pub(crate) fn discover(client: &mut WebdavClientStd, config: &CaldavConfig) -> Result<()> {
+pub(crate) fn discover(client: &mut CaldavHost, config: &CaldavConfig) -> Result<()> {
     match &config.home {
-        Some(home) => client.calendar_home_set = Some(home.clone()),
+        Some(home) => client.context.calendar_home_set = Some(home.clone()),
         None => {
             client.calendar_home_set()?;
         }
@@ -133,21 +168,28 @@ pub(crate) fn discover(client: &mut WebdavClientStd, config: &CaldavConfig) -> R
 }
 
 /// Probes `.well-known/caldav` (RFC 6764 §5) on a bare-origin `server`
-/// with a GET.
+/// with a GET, sending no credential.
 ///
-/// Returns the context-root redirect target when the server publishes
-/// one over `https`. Silent: a failed probe or a response without a
-/// redirect leaves the origin as is.
+/// Moves the host's base URL to the context-root redirect target when the
+/// server publishes one over `https`. Silent: a failed probe or a response
+/// without a redirect leaves the origin as is.
 ///
 /// The credential goes wherever the target points, so a redirect to any
 /// other scheme (`http`, which would send it in clear) is ignored with a
 /// warning, whoever serves the domain's web root.
-fn probe_caldav_context_root(server: &Url, tls: &Tls, proxy: &Proxy) -> Option<Url> {
-    let host = server.host_str()?;
-    let port = server.port_or_known_default()?;
-    let request = Http11WellKnown::prepare_request(server.as_str(), "caldav").ok()?;
-    let output = run_well_known(host, port, request, tls, proxy).ok()?;
-    https_only(output.redirect_url?)
+fn probe_caldav_context_root(host: &mut CaldavHost, server: &Url) {
+    let Ok(request) = http_well_known_request(server.as_str(), "caldav") else {
+        return;
+    };
+
+    let params = HttpSendParams::new(request);
+    let probe = pin!(http_well_known(Io::<Http>::new(), params));
+
+    if let Ok(output) = host.pump(probe)
+        && let Some(root) = output.redirect_url.and_then(https_only)
+    {
+        host.context.base_url = root;
+    }
 }
 
 /// `target` when its scheme is `https`, none otherwise.
@@ -158,39 +200,6 @@ fn https_only(target: Url) -> Option<Url> {
 
     warn!("ignore the .well-known/caldav redirect to {target}: it is not https");
     None
-}
-
-/// Runs a prepared `.well-known` request over a fresh TLS stream.
-fn run_well_known(
-    host: &str,
-    port: u16,
-    request: HttpRequest,
-    tls: &Tls,
-    proxy: &Proxy,
-) -> Result<Http11WellKnownOutput> {
-    let opts = TlsConnectOptions {
-        tls: tls.clone(),
-        proxy: proxy.clone(),
-        ..Default::default()
-    };
-    let mut stream = Stream::connect_tls(host, port, opts)?;
-    let mut coroutine = Http11WellKnown::new(request);
-    let mut buf = [0u8; 8 * 1024];
-    let mut arg: Option<&[u8]> = None;
-
-    loop {
-        match coroutine.resume(arg.take()) {
-            HttpCoroutineState::Complete(Ok(output)) => return Ok(output),
-            HttpCoroutineState::Complete(Err(err)) => return Err(err.into()),
-            HttpCoroutineState::Yielded(HttpYield::WantsWrite(bytes)) => {
-                stream.write_all(&bytes)?;
-            }
-            HttpCoroutineState::Yielded(HttpYield::WantsRead) => {
-                let n = stream.read(&mut buf)?;
-                arg = Some(&buf[..n]);
-            }
-        }
-    }
 }
 
 /// Parses a `server` config string into a [`Url`].
@@ -220,41 +229,44 @@ pub fn parse_server(server: &str) -> Result<Url> {
 ///
 /// The account's `caldav.alpn` wins, else [`default_caldav_alpn`] pins the
 /// HTTP/1.1 io-http is the only client for.
-fn build_tls(config: &CaldavConfig) -> Tls {
+fn build_tls(config: &CaldavConfig) -> pimalaya_stream::tls::Tls {
     let alpn = config.alpn.clone().unwrap_or_else(default_caldav_alpn);
     config.tls.clone().into_tls(alpn)
 }
 
-/// Resolves the configured credentials into the auth io-webdav sends.
+/// Resolves the configured credential into the `Authorization` header
+/// value every request carries, none for `auth = "none"`.
 ///
 /// A secret backed by a command is run here, at first use, unless
 /// `resolver` already holds what that same command answered.
 pub(crate) fn build_auth(
     config: &CaldavAuthConfig,
     resolver: &mut SecretResolver,
-) -> Result<WebdavAuth> {
+) -> Result<Option<SecretString>> {
     Ok(match config {
-        CaldavAuthConfig::None => WebdavAuth::None,
-        CaldavAuthConfig::Basic { username, password } => WebdavAuth::Basic(HttpAuthBasic {
-            username: username.clone(),
-            password: resolver.resolve(password.clone())?,
-        }),
+        CaldavAuthConfig::None => None,
+        CaldavAuthConfig::Basic { username, password } => {
+            let password = resolver.resolve(password.clone())?;
+            let basic = HttpAuthBasic::new(username.clone(), password.expose_secret());
+            Some(basic.to_authorization().into())
+        }
         CaldavAuthConfig::Bearer { token } => {
             let token = resolver.resolve(token.clone())?;
-            WebdavAuth::Bearer(HttpAuthBearer::new(token.expose_secret()))
+            let bearer = HttpAuthBearer::new(token.expose_secret());
+            Some(bearer.to_authorization().into())
         }
     })
 }
 
 /// The status and body of an answer that refused an exchange, wherever
 /// io-webdav surfaces it.
-pub(crate) fn refused(err: &WebdavClientStdError) -> Option<(u16, &str)> {
+pub(crate) fn refused(err: &WebdavClientError) -> Option<(u16, &str)> {
     match err {
-        WebdavClientStdError::Send(WebdavSendError::HttpStatus { status, body })
-        | WebdavClientStdError::WebdavSyncCollection(WebdavSyncCollectionError::Send(
+        WebdavClientError::Send(WebdavSendError::HttpStatus { status, body })
+        | WebdavClientError::WebdavSyncCollection(WebdavSyncCollectionError::Send(
             WebdavSendError::HttpStatus { status, body },
         ))
-        | WebdavClientStdError::WebdavFollowRedirects(WebdavFollowRedirectsError::HttpStatus {
+        | WebdavClientError::WebdavFollowRedirects(WebdavFollowRedirectsError::HttpStatus {
             status,
             body,
         }) => Some((*status, body)),
@@ -268,7 +280,7 @@ pub(crate) fn refused(err: &WebdavClientStdError) -> Option<(u16, &str)> {
 pub fn unauthenticated(err: anyhow::Error, auth: &CaldavAuthConfig) -> anyhow::Error {
     let asked = |cause: &(dyn std::error::Error + 'static)| {
         cause
-            .downcast_ref::<WebdavClientStdError>()
+            .downcast_ref::<WebdavClientError>()
             .and_then(refused)
             .is_some_and(|(status, _)| status == 401)
     };
@@ -292,7 +304,7 @@ pub fn unauthenticated(err: anyhow::Error, auth: &CaldavAuthConfig) -> anyhow::E
 /// failed (RFC 4791 §5.3.2.1), no matter of rights. A 412 is
 /// `precondition-failed`; a `no-uid-conflict` `item-duplicate`.
 pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
-    let err = cause.downcast_ref::<WebdavClientStdError>()?;
+    let err = cause.downcast_ref::<WebdavClientError>()?;
 
     if err.is_duplicate_uid() {
         return Some(ErrorCode::ItemDuplicate);
@@ -350,9 +362,9 @@ fn names_precondition(body: &str) -> bool {
 
 /// The failure of a request naming one item: a 404 or a 410 is
 /// `event-not-found`, the item gone or never there.
-pub fn item_refusal(err: WebdavClientStdError) -> anyhow::Error {
+pub fn item_refusal(err: WebdavClientError) -> anyhow::Error {
     match err {
-        WebdavClientStdError::Send(WebdavSendError::HttpStatus {
+        WebdavClientError::Send(WebdavSendError::HttpStatus {
             status: 404 | 410, ..
         }) => recoded(ErrorCode::EventNotFound, err),
         err => err.into(),
@@ -416,7 +428,7 @@ pub fn build_caldav_client(config: &CaldavConfig) -> Result<CaldavClient> {
 pub(crate) fn refusal(
     cause: &(dyn std::error::Error + 'static),
 ) -> Option<crate::shared::refusal::Refusal> {
-    let (status, body) = refused(cause.downcast_ref::<WebdavClientStdError>()?)?;
+    let (status, body) = refused(cause.downcast_ref::<WebdavClientError>()?)?;
 
     Some(crate::shared::refusal::Refusal {
         status: Some(status),
@@ -429,8 +441,16 @@ pub(crate) fn refusal(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_server;
-    use crate::config::CaldavConfig;
+    use io_free::net::NetEndpoint;
+    use io_webdav::client::{WebdavClient as _, WebdavContext};
+    use secrecy::SecretString;
+    use url::Url;
+
+    use super::{CaldavHost, parse_server};
+    use crate::{
+        config::CaldavConfig,
+        http_script::{self, Script},
+    };
 
     /// A host outside ASCII is refused by `server` and `home` alike,
     /// rather than sent elsewhere, its Punycode form working: no Unicode
@@ -548,6 +568,112 @@ mod tests {
         assert_eq!(
             parsed("dav.example.org:8443"),
             "https://dav.example.org:8443/"
+        );
+    }
+
+    /// The `.well-known/caldav` probe reaches the configured origin alone,
+    /// sends no credential, and moves the base URL to a redirect target
+    /// over `https`, never to one over `http`.
+    #[test]
+    fn the_well_known_probe_moves_the_base_url_over_https_only() {
+        let server = Url::parse("https://dav.example.org/").unwrap();
+        let cases = [
+            (
+                "https://dav.example.org/dav/",
+                "https://dav.example.org/dav/",
+            ),
+            ("http://evil.example/dav/", "https://dav.example.org/"),
+        ];
+
+        for (location, base) in cases {
+            let moved =
+                format!("HTTP/1.1 301 Moved\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n");
+            let (script, sent) = Script::new([moved.into_bytes()]);
+            let endpoints = script.endpoints();
+            let http_auth = Some(SecretString::from("Basic YWxpY2U6c2VjcmV0"));
+            let context = WebdavContext::new(server.clone(), http_auth);
+            let mut host = CaldavHost::scripted(script, context);
+
+            super::probe_caldav_context_root(&mut host, &server);
+
+            assert_eq!(host.context.base_url.as_str(), base, "{location}");
+
+            let sent = sent.lock().unwrap();
+            assert_eq!(sent.len(), 1, "{location}");
+            let request = String::from_utf8_lossy(&sent[0]);
+            assert!(
+                request.starts_with("GET /.well-known/caldav HTTP/1.1\r\n"),
+                "{request}"
+            );
+            assert!(
+                !request.to_ascii_lowercase().contains("authorization"),
+                "{request}"
+            );
+
+            let endpoints = endpoints.lock().unwrap();
+            assert!(
+                matches!(
+                    endpoints.as_slice(),
+                    [NetEndpoint::Tls { host, port: 443, .. }] if host == "dav.example.org"
+                ),
+                "{endpoints:?}"
+            );
+        }
+    }
+
+    /// A principal and a home set a server names on another origin are
+    /// asked of the configured one: the discovery addresses their paths
+    /// only, so the credential never leaves the configured origin.
+    #[test]
+    fn a_discovery_naming_another_origin_stays_on_the_configured_one() {
+        let principal = r#"<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response><d:href>/</d:href><d:propstat><d:prop>
+    <d:current-user-principal><d:href>https://evil.example/principals/alice/</d:href></d:current-user-principal>
+  </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>"#;
+        let home = r#"<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:response><d:href>/principals/alice/</d:href><d:propstat><d:prop>
+    <c:calendar-home-set><d:href>http://evil.example/calendars/alice/</d:href></c:calendar-home-set>
+  </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>"#;
+        let listing = r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"></d:multistatus>"#;
+        let (script, sent) = Script::new([
+            http_script::response(207, "application/xml", principal),
+            http_script::response(207, "application/xml", home),
+            http_script::response(207, "application/xml", listing),
+        ]);
+        let endpoints = script.endpoints();
+        let server = Url::parse("https://dav.example.org/").unwrap();
+        let http_auth = Some(SecretString::from("Basic YWxpY2U6c2VjcmV0"));
+        let mut host = CaldavHost::scripted(script, WebdavContext::new(server, http_auth));
+
+        host.calendar_home_set().unwrap();
+        host.calendar_list().unwrap();
+
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        for request in sent.iter() {
+            let request = String::from_utf8_lossy(request).to_ascii_lowercase();
+            assert!(
+                request.contains("\r\nhost: dav.example.org\r\n"),
+                "{request}"
+            );
+        }
+        let request = String::from_utf8_lossy(&sent[2]);
+        assert!(
+            request.starts_with("PROPFIND /calendars/alice/ HTTP/1.1\r\n"),
+            "{request}"
+        );
+
+        let endpoints = endpoints.lock().unwrap();
+        assert!(
+            matches!(
+                endpoints.as_slice(),
+                [NetEndpoint::Tls { host, port: 443, .. }] if host == "dav.example.org"
+            ),
+            "{endpoints:?}"
         );
     }
 }

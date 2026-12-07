@@ -6,9 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Changed the minimum Rust version to 1.92.
+- Changed every network backend (CalDAV, JMAP, Google Calendar, Microsoft Graph) to wait one minute at most for the connect, the TLS handshake, each read and each write, each socket operation its own budget. A read already waited a minute; a connect or a write slower than that now fails.
+- Changed CalDAV, JMAP, Google Calendar and Microsoft Graph to send a read (`GET`, `PROPFIND`, `REPORT`) again once, on a new connection, when the reused connection it went out on closed before any answer. A write (`PUT`, `DELETE`, `PROPPATCH`, `MKCALENDAR`, `POST`, `PATCH`) is never sent twice, its first attempt possibly landed: it fails with the network error, where CalDAV sent it again. A request lost on the new connection it opened is not sent again either, so `account check` on a pinned CalDAV `home` whose server drops that first connection now fails its row.
+- Changed JMAP to send each request to the origin the session names for it (`apiUrl`, `uploadUrl`, `downloadUrl`, RFC 8620 section 2), keeping one connection per origin, and to refuse a session read over `https` naming another scheme.
+- Changed Google Calendar, Microsoft Graph and a CalDAV `home` to connect at their first request rather than when their client is built.
+- Changed the redirects a CalDAV discovery or a JMAP session discovery reads to 301, 302, 303, 307 and 308 alone, and the refused CalDAV redirect to read `WebDAV server returned unexpected redirect to <url>`.
+- Changed the errors of the backend libraries to read as their chain, one level per message, the causes in `sources`, and a vdir filesystem failure to read `Vdir filesystem request on <path> failed`, its cause in io-free's words (`Permission denied on path` for `Permission denied (os error 13)`). Codes and exit statuses are unchanged.
+- Changed the ALPN identifiers of each HTTP backend to be offered under native-tls too, where only rustls offered them.
+- Changed the vdir backend to flush each file it writes and its directory before reporting the write done, staging it on a temporary file named at random that is never replaced.
+- Changed the `rustls-ring`, `rustls-aws` and `native-tls` features to enable pimalaya-stream's alone, the io-* crates declaring no TLS feature any more.
+
 ### Fixed
 
 - Fixed the unit tests binding or connecting a loopback socket, which failed in a build sandbox without network, such as the Nix one on macOS: the CalDAV account check runs over a scripted stream, and the proxy tests moved to the integration suite.
+- Fixed a proxy URL's username and password being sent percent-encoded, so `al%40ice` now authenticates as `al@ice`, and `http://proxy:80` reaching port 8080 where it names port 80.
+
+### Security
+
+- Fixed a proxy named `https://`, in `proxy.url` or in a proxy environment variable, being reached as a plain HTTP proxy, its `Proxy-Authorization` sent in clear: Calendula speaks no TLS to a proxy, so such a URL is now refused. A proxy speaking plain HTTP is named `http://`.
+- Fixed a connection taking its proxy from the environment skipping a first proxy variable (`all_proxy` before `https_proxy`, lowercase before uppercase) that is not a proxy URL, going on to the next variable and finally connecting directly: the connection now fails naming the variable.
+- Fixed proxy credentials that could never authenticate being sent anyway, a SOCKS5 username without a password sending an empty password: they are now refused before connecting.
 
 ## [1.0.0] - 2026-11-26
 

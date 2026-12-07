@@ -4,7 +4,7 @@ description = "CLI to manage calendars"
 version = "1.0.0"
 authors = ["Clément DOUIN (soywod) <clement.douin@posteo.net>"]
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.92"
 license = "MIT OR Apache-2.0"
 categories = ["command-line-utilities"]
 keywords = ["cli", "calendar", "caldav", "vdir", "ical"]
@@ -13,16 +13,16 @@ repository = "https://github.com/pimalaya/calendula"
 
 [features]
 default = ["rustls-ring", "caldav", "jmap", "gcal", "msgraph", "vdir", "pimdir", "vendored"]
-native-tls = ["pimalaya-stream/native-tls", "io-webdav?/native-tls", "io-jmap?/native-tls", "io-gcal?/native-tls", "io-msgraph?/native-tls"]
-rustls-aws = ["pimalaya-stream/rustls-aws", "io-webdav?/rustls-aws", "io-jmap?/rustls-aws", "io-gcal?/rustls-aws", "io-msgraph?/rustls-aws"]
-rustls-ring = ["pimalaya-stream/rustls-ring", "io-webdav?/rustls-ring", "io-jmap?/rustls-ring", "io-gcal?/rustls-ring", "io-msgraph?/rustls-ring"]
-caldav = ["dep:io-webdav", "dep:io-http", "dep:secrecy"]
-jmap = ["dep:io-jmap", "dep:blake3", "dep:secrecy", "io-jmap/std", "io-jmap/ical", "ical-rs/jscalendar"]
-gcal = ["dep:io-gcal", "dep:secrecy", "io-gcal/ical"]
-msgraph = ["dep:io-msgraph", "dep:secrecy", "io-msgraph/std", "io-msgraph/ical"]
-vdir = ["dep:io-vdir"]
+native-tls = ["pimalaya-stream/native-tls"]
+rustls-aws = ["pimalaya-stream/rustls-aws"]
+rustls-ring = ["pimalaya-stream/rustls-ring"]
+caldav = ["dep:io-webdav", "dep:io-http", "dep:io-free", "pimalaya-stream/net", "dep:secrecy"]
+jmap = ["dep:io-jmap", "dep:io-http", "dep:io-free", "pimalaya-stream/net", "dep:blake3", "dep:secrecy", "io-jmap/ical", "ical-rs/jscalendar"]
+gcal = ["dep:io-gcal", "dep:io-http", "dep:io-free", "pimalaya-stream/net", "dep:secrecy", "io-gcal/ical", "io-http/serde"]
+msgraph = ["dep:io-msgraph", "dep:io-http", "dep:io-free", "pimalaya-stream/net", "dep:secrecy", "io-msgraph/ical"]
+vdir = ["dep:io-vdir", "dep:io-free", "pimalaya-stream/fs"]
 pimdir = ["dep:ariadne", "dep:io-pimdir", "io-pimdir/search", "io-pimdir/calendar"]
-vendored = ["pimalaya-stream/vendored", "io-webdav?/vendored", "io-jmap?/vendored", "io-gcal?/vendored", "io-msgraph?/vendored", "io-pimdir?/vendored"]
+vendored = ["pimalaya-stream/vendored", "io-pimdir?/vendored"]
 
 [profile.release]
 lto = "fat"
@@ -34,7 +34,7 @@ panic = "abort"
 pimalaya-cli = { version = "0.8.1", default-features = false, features = ["build"] }
 
 [dev-dependencies]
-io-oauth = { version = "0.8", default-features = false, features = ["std", "jwt-bearer", "rustls-ring"] }
+io-oauth = { version = "0.8", default-features = false, features = ["std", "jwt-bearer"] }
 io-pimdir = { version = "1.0.0", default-features = false, features = ["client", "indexer"] }
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 tempfile = { version = "3", default-features = false }
@@ -51,13 +51,14 @@ getrandom = { version = "0.4", default-features = false }
 humansize = { version = "2", default-features = false }
 ical-rs = { version = "0.7.3", default-features = false, features = ["parser", "tzdb"] }
 idna_adapter = { version = "=1.0.0", default-features = false }
-io-gcal = { version = "0.6.0", default-features = false, features = ["std"], optional = true }
-io-http = { version = "0.9", default-features = false, optional = true }
-io-jmap = { version = "0.11.1", default-features = false, features = ["std"], optional = true }
-io-msgraph = { version = "0.11.1", default-features = false, optional = true }
+io-free = { version = "0.1", default-features = false, optional = true }
+io-gcal = { version = "0.6.0", default-features = false, features = ["client"], optional = true }
+io-http = { version = "0.9", default-features = false, features = ["client"], optional = true }
+io-jmap = { version = "0.11.1", default-features = false, features = ["client"], optional = true }
+io-msgraph = { version = "0.11.1", default-features = false, features = ["client"], optional = true }
 io-pimdir = { version = "1.0.0", default-features = false, features = ["client"], optional = true }
 io-vdir = { version = "0.3", default-features = false, features = ["client"], optional = true }
-io-webdav = { version = "0.14.0", default-features = false, features = ["std"], optional = true }
+io-webdav = { version = "0.14.0", default-features = false, features = ["client"], optional = true }
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 log = { version = "0.4", default-features = false }
 pimalaya-cli = { version = "0.8.1", default-features = false, features = ["mcp", "prompt", "repl", "terminal"] }
@@ -70,3 +71,15 @@ serde_json = { version = "1", default-features = false, features = ["std"] }
 simd-cpu = { version = "0.1", default-features = false, features = ["std"] }
 unicode-width = { version = "0.2", default-features = false }
 url = { version = "2.5", default-features = false }
+
+[patch.crates-io]
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "coroutine-v2" }
+io-gcal = { git = "https://github.com/pimalaya/io-gcal", branch = "coroutine-v2" }
+io-http = { git = "https://github.com/pimalaya/io-http", branch = "coroutine-v2" }
+io-jmap = { git = "https://github.com/pimalaya/io-jmap", branch = "coroutine-v2" }
+io-msgraph = { git = "https://github.com/pimalaya/io-msgraph", branch = "coroutine-v2" }
+io-oauth = { git = "https://github.com/pimalaya/io-oauth", branch = "coroutine-v2" }
+io-proxy = { git = "https://github.com/pimalaya/io-proxy", branch = "coroutine-v2" }
+io-vdir = { git = "https://github.com/pimalaya/io-vdir", branch = "coroutine-v2" }
+io-webdav = { git = "https://github.com/pimalaya/io-webdav", branch = "coroutine-v2" }
+pimalaya-stream = { git = "https://github.com/pimalaya/stream", branch = "coroutine-v2" }

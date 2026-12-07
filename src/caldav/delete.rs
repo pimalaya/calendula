@@ -5,6 +5,7 @@
 
 use anyhow::Result;
 use clap::Parser;
+use io_webdav::client::WebdavClient as _;
 use pimalaya_cli::printer::Printer;
 
 use crate::{
@@ -34,7 +35,7 @@ pub struct CaldavDeleteCommand {
 impl CaldavDeleteCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: CaldavClient) -> Result<()> {
         client
-            .delete_item(&self.calendar_id, &self.item_id, self.if_match.as_deref())
+            .item_delete(&self.calendar_id, &self.item_id, self.if_match.as_deref())
             .map_err(item_refusal)?;
 
         printer.out(IdReceipt {

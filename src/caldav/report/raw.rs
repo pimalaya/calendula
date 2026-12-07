@@ -11,10 +11,13 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
+use io_free::io::Io;
+use io_http::coroutine::Http;
 use io_webdav::{
+    client::WebdavClient as _,
     rfc4791::calendar::CALENDAR_DATA,
     rfc4918::{
-        GETETAG, WebdavMultistatus, WebdavResponseEntry, collection_path, report::WebdavReport,
+        GETETAG, WebdavMultistatus, WebdavResponseEntry, collection_path, report::webdav_report,
     },
 };
 use pimalaya_cli::{columns::Columns, printer::Printer, sanitize, session::check_stdin};
@@ -60,20 +63,26 @@ impl CaldavReportRawCommand {
         let body = read_xml(&self.xml)?;
 
         let home = client
+            .context
             .calendar_home_set
-            .as_ref()
+            .clone()
             .ok_or_else(|| anyhow!("Calendar home-set is not resolved"))?;
         let path = collection_path(home.path(), &self.calendar_id);
+        let base_url = client.context.base_url.clone();
+        let user_agent = client.context.user_agent.clone();
+        let http_auth = client.context.http_auth.clone();
 
-        let coroutine = WebdavReport::<WebdavMultistatus>::new(
-            &client.base_url,
-            client.auth(),
-            &client.user_agent,
+        let io = Io::<Http>::new();
+        let report = webdav_report::<WebdavMultistatus, _>(
+            io,
+            &base_url,
+            http_auth.as_ref(),
+            &user_agent,
             &path,
             self.depth,
             body,
         );
-        let multistatus = client.run(coroutine)?;
+        let multistatus = client.run(report)?;
 
         printer.out(CaldavReportRawOutput {
             sync_token: multistatus.sync_token,
@@ -187,12 +196,7 @@ impl fmt::Display for CaldavReportRawOutput {
 
 #[cfg(test)]
 mod tests {
-    use std::io::ErrorKind;
-
-    use io_webdav::{
-        client::{WebdavClientStd, WebdavStream},
-        rfc4918::WebdavAuth,
-    };
+    use io_webdav::client::WebdavClient as _;
     use pimalaya_cli::{
         error::{code_of, with_code},
         printer::CapturePrinter,
@@ -201,9 +205,9 @@ mod tests {
 
     use super::CaldavReportRawCommand;
     use crate::{
-        caldav::client::CaldavClient,
+        caldav::client::{CaldavClient, CaldavHost},
         error::{ErrorCode, code},
-        script::{self, Requests, Script},
+        http_script::{self, Requests, Script},
     };
 
     /// The item the server answers, each line ending in a CRLF.
@@ -245,15 +249,14 @@ END:VCALENDAR&#13;
 
     /// A server answering [`MULTISTATUS`], and the requests it receives.
     fn answering() -> (Script, Requests) {
-        Script::new([script::response(207, "application/xml", MULTISTATUS)])
+        Script::new([http_script::response(207, "application/xml", MULTISTATUS)])
     }
 
     /// A client whose home set is `/dav/`, over `script`.
     fn over(script: Script) -> CaldavClient {
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/dav/").unwrap();
-        let inner =
-            WebdavClientStd::from_parts(script, WebdavAuth::None, base, None, Some(home), None);
+        let inner = CaldavHost::from_parts(script, base, Some(home));
         CaldavClient::new(inner)
     }
 
@@ -287,17 +290,14 @@ END:VCALENDAR&#13;
 
     /// A server that closed the connection after the previous request (an
     /// idle keep-alive timing out) gets the REPORT again on a fresh one, as
-    /// every io-webdav request does, and its answer is printed.
+    /// every safe io-webdav request does, and its answer is printed.
     #[test]
     fn a_raw_report_is_sent_again_on_a_fresh_connection() {
-        let (closed, sent) = Script::new([]);
-        let mut client = over(closed);
-        let (fresh, resent) = answering();
-        let mut fresh = Some(fresh);
-        client.set_reconnect(Box::new(move || {
-            let fresh = fresh.take().ok_or(ErrorKind::NotConnected)?;
-            Ok(Box::new(fresh) as Box<dyn WebdavStream>)
-        }));
+        let multistatus = || http_script::response(207, "application/xml", MULTISTATUS);
+        let (script, sent) = Script::new([multistatus(), Vec::new(), multistatus()]);
+        let endpoints = script.endpoints();
+        let mut client = over(script);
+        client.calendar_list().unwrap();
 
         let mut printer = CapturePrinter::default();
         report("My Cal").execute(&mut printer, client).unwrap();
@@ -306,20 +306,21 @@ END:VCALENDAR&#13;
         assert_eq!(output["responses"][0]["dataBytes"], ITEM.len(), "{output}");
 
         let sent = sent.lock().unwrap();
-        let resent = resent.lock().unwrap();
-        assert_eq!(*resent, *sent);
-        let request = String::from_utf8_lossy(&resent[0]);
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[1], sent[2]);
+        let request = String::from_utf8_lossy(&sent[2]);
         assert!(
             request.starts_with("REPORT /dav/My%20Cal/ HTTP/1.1\r\n"),
             "{request}"
         );
+        assert_eq!(endpoints.lock().unwrap().len(), 2);
     }
 
     /// A refused REPORT carries the code of any CalDAV refusal, its message
     /// the server's status.
     #[test]
     fn a_refused_raw_report_is_coded() {
-        let response = script::response(403, "text/plain", "Forbidden");
+        let response = http_script::response(403, "text/plain", "Forbidden");
         let (script, _) = Script::new([response]);
         let mut printer = CapturePrinter::default();
         let err = report("cal")

@@ -7,6 +7,10 @@ use core::fmt;
 
 use anyhow::Result;
 use clap::Parser;
+use io_vdir::{
+    client::VdirClient as _,
+    item::store::{VdirItemStoreMode, VdirItemStoreOutput},
+};
 use pimalaya_cli::printer::Printer;
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -35,7 +39,7 @@ pub struct VdirItemAddCommand {
 }
 
 impl VdirItemAddCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: VdirClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, mut client: VdirClient) -> Result<()> {
         let path = client.collection_path(&self.collection)?;
         let contents = self.input.read()?;
         let kind = match self.kind {
@@ -43,7 +47,9 @@ impl VdirItemAddCommand {
             None => sniff_kind(&contents),
         };
 
-        let (id, _) = client.store_item(path, None, kind, contents)?;
+        let mode = VdirItemStoreMode::Replace;
+        let VdirItemStoreOutput { id, .. } =
+            client.item_store(&path, None, kind, contents, mode)?;
 
         printer.out(VdirItemAddOutput { id })
     }

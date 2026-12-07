@@ -25,20 +25,20 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, bail};
 use ical::component::IcalComponentKind;
 use io_msgraph::v1::{
-    client::{MsgraphClientStd, MsgraphClientStdError},
+    client::{MsgraphClient as _, MsgraphClientError},
     field::MsgraphField,
     rest::users::{
-        calendars::{MsgraphCalendar, list::MsgraphCalendarsListParams},
+        calendars::{MsgraphCalendar, list::MsgraphCalendarListParams},
         events::{
             MsgraphEvent, MsgraphEventType,
             ical::{
                 MSGRAPH_EVENT_ICAL_SELECT, MSGRAPH_EVENT_STASH_EXPAND, MsgraphEventInstanceAction,
                 MsgraphEventInstanceChange, MsgraphEventSeries,
             },
-            list::MsgraphEventsListParams,
+            list::MsgraphEventListParams,
         },
     },
-    send::{MSGRAPH_API_BASE, MsgraphSend},
+    send::{MSGRAPH_API_BASE, MsgraphRequest},
 };
 use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
 use log::warn;
@@ -50,7 +50,7 @@ use pimalaya_cli::error::{CodedError, code_of};
 use crate::{
     config::MsgraphConfig,
     error::{self, ErrorCode},
-    msgraph::client::{connect, event_refusal},
+    msgraph::client::{MsgraphHost, connect, event_refusal},
     shared::{
         calendar::{Calendar, CalendarDiff},
         client::window,
@@ -67,7 +67,7 @@ const HORIZON_YEARS: i16 = 5;
 
 /// The shared-API glue over a connected Microsoft Graph client.
 pub struct MsgraphBackend {
-    client: MsgraphClientStd,
+    client: MsgraphHost,
 }
 
 impl MsgraphBackend {
@@ -83,11 +83,11 @@ impl MsgraphBackend {
 
     /// Lists every calendar of the user.
     pub fn list_calendars(&mut self) -> Result<Vec<Calendar>> {
-        let params = MsgraphCalendarsListParams {
+        let params = MsgraphCalendarListParams {
             top: Some(100),
             ..Default::default()
         };
-        let mut page = self.client.calendars_list(&params)?.response;
+        let mut page = self.client.calendar_list(&params)?.response;
 
         let mut calendars = Vec::new();
         loop {
@@ -184,16 +184,13 @@ impl MsgraphBackend {
             return Ok(CalendarItemList::default());
         }
 
-        let params = MsgraphEventsListParams {
+        let params = MsgraphEventListParams {
             top: Some(PAGE_SIZE),
             select: Some(MSGRAPH_EVENT_ICAL_SELECT),
             expand: Some(MSGRAPH_EVENT_STASH_EXPAND),
             ..Default::default()
         };
-        let mut page = self
-            .client
-            .events_list(Some(calendar_id), &params)?
-            .response;
+        let mut page = self.client.event_list(Some(calendar_id), &params)?.response;
 
         let mut events = Vec::new();
         loop {
@@ -202,7 +199,7 @@ impl MsgraphBackend {
             let Some(next) = page.next_link else {
                 break;
             };
-            page = self.client.events_list_from_link(&next)?.response;
+            page = self.client.event_list_from_link(&next)?.response;
         }
 
         let mut events = unique(events)?;
@@ -371,7 +368,7 @@ impl MsgraphBackend {
         master_id: &str,
         changes: &[MsgraphEventInstanceChange],
     ) -> Result<()> {
-        let params = MsgraphEventsListParams {
+        let params = MsgraphEventListParams {
             top: Some(PAGE_SIZE),
             select: Some(MSGRAPH_EVENT_ICAL_SELECT),
             ..Default::default()
@@ -381,7 +378,7 @@ impl MsgraphBackend {
             let (start, end) = &change.window;
             let mut page = self
                 .client
-                .event_instances(master_id, start, end, &params)
+                .event_instance_list(master_id, start, end, &params)
                 .map_err(event_refusal)?
                 .response;
 
@@ -393,7 +390,7 @@ impl MsgraphBackend {
                 let Some(next) = page.next_link else {
                     break None;
                 };
-                page = self.client.events_list_from_link(&next)?.response;
+                page = self.client.event_list_from_link(&next)?.response;
             };
 
             match (instance, &change.action) {
@@ -448,7 +445,7 @@ impl MsgraphBackend {
                 .path_segments_mut()
                 .map_err(|()| anyhow::anyhow!("Cannot build the Graph URL of `{item_id}`"))?;
             segments.pop_if_empty();
-            match self.client.user_id.as_str() {
+            match self.client.context.user_id.as_str() {
                 "me" => segments.push("me"),
                 user => segments.push("users").push(user),
             };
@@ -456,8 +453,8 @@ impl MsgraphBackend {
         }
         url.set_query(Some("$select=id"));
 
-        let send: MsgraphSend<serde_json::Value> = MsgraphSend::get(&self.client.auth, url);
-        match self.client.run(send) {
+        let request = MsgraphRequest::get(&self.client.context.http_auth, url);
+        match self.client.raw::<serde_json::Value>(request) {
             Ok(_) => Ok(()),
             Err(err) => {
                 let err = event_refusal(err);
@@ -509,7 +506,7 @@ impl MsgraphBackend {
             return Ok(Vec::new());
         };
 
-        let params = MsgraphEventsListParams {
+        let params = MsgraphEventListParams {
             top: Some(PAGE_SIZE),
             // NOTE: an exception needs its originalStart for its
             // RECURRENCE-ID, which the default listing leaves out.
@@ -521,7 +518,7 @@ impl MsgraphBackend {
         for (start, end) in windows {
             let mut page = self
                 .client
-                .event_instances(&event.id, &start, &end, &params)
+                .event_instance_list(&event.id, &start, &end, &params)
                 .map_err(event_refusal)?
                 .response;
 
@@ -535,7 +532,7 @@ impl MsgraphBackend {
                 let Some(next) = page.next_link else {
                     break;
                 };
-                page = self.client.events_list_from_link(&next)?.response;
+                page = self.client.event_list_from_link(&next)?.response;
             }
         }
 
@@ -637,7 +634,7 @@ fn changed(item_id: &str) -> anyhow::Error {
 /// and `ErrorFolderExists`, Exchange keeping one calendar per name,
 /// `calendar-duplicate`.
 pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
-    let MsgraphClientStdError::Send(send) = cause.downcast_ref::<MsgraphClientStdError>()? else {
+    let MsgraphClientError::Send(send) = cause.downcast_ref::<MsgraphClientError>()? else {
         return None;
     };
     let err = send.api()?;
@@ -728,7 +725,7 @@ fn read_within(range: Option<&CalendarTimeRange>, today: Date) -> Result<(Date, 
 pub(crate) fn refusal(
     cause: &(dyn std::error::Error + 'static),
 ) -> Option<crate::shared::refusal::Refusal> {
-    let MsgraphClientStdError::Send(send) = cause.downcast_ref::<MsgraphClientStdError>()? else {
+    let MsgraphClientError::Send(send) = cause.downcast_ref::<MsgraphClientError>()? else {
         return None;
     };
     let err = send.api()?;
@@ -744,36 +741,15 @@ pub(crate) fn refusal(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::VecDeque,
-        io::{Read, Result as IoResult, Write},
-    };
+    use io_free::net::NetEndpoint;
 
     use super::*;
+    use crate::http_script::Script;
 
-    /// A stream answering each read with the next canned response.
-    struct Scripted {
-        responses: VecDeque<Vec<u8>>,
-        written: Vec<u8>,
-    }
-
-    impl Read for Scripted {
-        fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
-            let response = self.responses.pop_front().unwrap_or_default();
-            buf[..response.len()].copy_from_slice(&response);
-            Ok(response.len())
-        }
-    }
-
-    impl Write for Scripted {
-        fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
-            self.written.extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> IoResult<()> {
-            Ok(())
-        }
+    /// An HTTP/1.1 200 response carrying `body`.
+    fn ok(body: &str) -> Vec<u8> {
+        let len = body.len();
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n{body}").into_bytes()
     }
 
     #[test]
@@ -782,25 +758,24 @@ mod tests {
             r#"{"value":[{"id":"A"}],"@odata.nextLink":"https://graph.example.org/v1.0/next"}"#,
             r#"{"value":[{"id":"B"}]}"#,
         ];
-        let response = |body: &str| {
-            let len = body.len();
-            format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n{body}").into_bytes()
-        };
-        let stream = Scripted {
-            responses: pages.into_iter().map(response).collect(),
-            written: Vec::new(),
-        };
+        let (script, written) = Script::new(pages.map(ok));
+        let endpoints = script.endpoints();
         let mut backend = MsgraphBackend {
-            client: MsgraphClientStd::new(stream, "made-up", Default::default()),
+            client: MsgraphHost::scripted_me(script, "made-up"),
         };
 
         let err = backend.list_calendars().unwrap_err().to_string();
         assert!(err.contains("graph.example.org"), "{err}");
 
-        let stream = backend.client.stream.as_any_mut();
-        let written = &stream.downcast_mut::<Scripted>().unwrap().written;
-        let written = String::from_utf8_lossy(written);
+        let written = String::from_utf8_lossy(&written.lock().unwrap().concat()).into_owned();
         assert!(!written.contains("graph.example.org"), "{written}");
+        let endpoints = endpoints.lock().unwrap();
+        assert!(
+            endpoints.iter().all(
+                |to| matches!(to, NetEndpoint::Tls { host, .. } if host == "graph.microsoft.com")
+            ),
+            "{endpoints:?}"
+        );
     }
 
     /// An unset colour, which Graph spells `""`, reads as none, and the
@@ -810,14 +785,9 @@ mod tests {
         let page = r##"{"value":[{"id":"A","name":"Calendar","hexColor":"",
                        "isDefaultCalendar":true},
                       {"id":"B","name":"Other","hexColor":"#ff0000"}]}"##;
-        let len = page.len();
-        let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n{page}");
-        let stream = Scripted {
-            responses: VecDeque::from([response.into_bytes()]),
-            written: Vec::new(),
-        };
+        let (script, _) = Script::new([ok(page)]);
         let mut backend = MsgraphBackend {
-            client: MsgraphClientStd::new(stream, "made-up", Default::default()),
+            client: MsgraphHost::scripted_me(script, "made-up"),
         };
 
         let calendars = backend.list_calendars().unwrap();
@@ -859,38 +829,8 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) mod scripted {
-    use std::{
-        collections::VecDeque,
-        io::{Read, Result as IoResult, Write},
-    };
-
     use super::*;
-
-    /// A stream answering each read with the next canned response, keeping
-    /// the requests written to it.
-    pub(crate) struct Answers {
-        responses: VecDeque<Vec<u8>>,
-        pub(crate) written: Vec<u8>,
-    }
-
-    impl Read for Answers {
-        fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
-            let response = self.responses.pop_front().unwrap_or_default();
-            buf[..response.len()].copy_from_slice(&response);
-            Ok(response.len())
-        }
-    }
-
-    impl Write for Answers {
-        fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
-            self.written.extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> IoResult<()> {
-            Ok(())
-        }
-    }
+    use crate::http_script::Script;
 
     /// A backend whose server answers each `(status, body)` in turn.
     pub(crate) fn answering(answers: &[(u16, &str)]) -> MsgraphBackend {
@@ -902,28 +842,25 @@ pub(crate) mod scripted {
             )
             .into_bytes()
         };
-        let stream = Answers {
-            responses: answers.iter().map(response).collect(),
-            written: Vec::new(),
-        };
+        let (script, _) = Script::new(answers.iter().map(response).collect::<Vec<_>>());
 
         MsgraphBackend {
-            client: MsgraphClientStd::new(stream, "made-up", Default::default()),
+            client: MsgraphHost::scripted_me(script, "made-up"),
         }
     }
 
     impl MsgraphBackend {
-        /// The client the backend runs over, for a protocol command.
-        pub(crate) fn into_client(self) -> MsgraphClientStd {
+        /// The host the backend runs over, for a protocol command.
+        pub(crate) fn into_client(self) -> MsgraphHost {
             self.client
         }
     }
 
     /// The requests `backend` sent, one request line each.
     pub(crate) fn requests(backend: &mut MsgraphBackend) -> Vec<String> {
-        let stream = backend.client.stream.as_any_mut();
-        let written = &stream.downcast_mut::<Answers>().unwrap().written;
-        String::from_utf8_lossy(written)
+        let written = backend.client.sent();
+        let written = written.lock().unwrap().concat();
+        String::from_utf8_lossy(&written)
             .lines()
             .filter(|line| line.ends_with(" HTTP/1.1"))
             .map(str::to_owned)

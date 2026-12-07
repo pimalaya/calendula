@@ -41,7 +41,7 @@ use io_jmap::{
             set::{JmapCalendarEventSetArgs, JmapCalendarEventSetItemError},
         },
     },
-    client::JmapClientStd,
+    client::JmapClient as _,
 };
 use log::warn;
 use pimalaya_cli::error::{CodedError, with_code};
@@ -51,7 +51,7 @@ use crate::{
     config::JmapConfig,
     error::{self, ErrorCode},
     jmap::{
-        client::connect,
+        client::{JmapHost, connect},
         error::{JmapSetError, set_error},
         project,
     },
@@ -66,7 +66,7 @@ const CREATE_ID: &str = "c0";
 
 /// The shared-API glue over a JMAP client with an open session.
 pub struct JmapBackend {
-    client: JmapClientStd,
+    client: JmapHost,
 }
 
 impl JmapBackend {
@@ -557,7 +557,9 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::script::{Requests, Script, response};
+    use secrecy::SecretString;
+
+    use crate::http_script::{Requests, Script, response};
 
     /// The backend over a JMAP server answering each request with the next
     /// of `bodies`, its session naming account `a1` for calendars, and the
@@ -569,7 +571,6 @@ mod tests {
     /// As [`scripted`], the account's calendars capability `capability`.
     fn scripted_as(bodies: &[&str], capability: Value) -> (JmapBackend, Requests) {
         use io_jmap::rfc8620::session::JmapSession;
-        use secrecy::SecretString;
 
         let session: JmapSession = serde_json::from_value(json!({
             "username": "", "capabilities": {JMAP_CALENDARS_CAPABILITY: {}},
@@ -585,7 +586,7 @@ mod tests {
             .map(|body| response(200, "application/json", body));
         let (script, requests) = Script::new(responses);
         let auth = SecretString::from("Bearer token");
-        let client = JmapClientStd::from_parts(script, auth, session);
+        let client = JmapHost::from_parts(script, auth, session);
 
         (JmapBackend { client }, requests)
     }
@@ -1011,5 +1012,27 @@ mod tests {
             "{err:#}"
         );
         assert_eq!(err.to_string(), "JMAP Calendar create rejected: forbidden");
+    }
+
+    /// A JMAP API refusing a call with HTTP 403 or 429 is coded
+    /// `permission-denied` or `rate-limited`, whichever method asked.
+    #[test]
+    fn an_api_refusal_is_coded_by_its_status() {
+        let cases = [
+            (403, Some(ErrorCode::PermissionDenied)),
+            (429, Some(ErrorCode::RateLimited)),
+            (500, None),
+        ];
+
+        for (status, expected) in cases {
+            let (mut backend, _) = scripted(&[]);
+            let (script, _) = Script::new([response(status, "text/plain", "refused")]);
+            let session = backend.client.context.session.clone().unwrap();
+            let auth = SecretString::from("Bearer token");
+            backend.client = JmapHost::from_parts(script, auth, (*session).clone());
+
+            let err = backend.list_calendars().unwrap_err();
+            assert_eq!(error::code(&err), expected, "{status}: {err:#}");
+        }
     }
 }

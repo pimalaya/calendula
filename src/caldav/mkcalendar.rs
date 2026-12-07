@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_webdav::rfc4791::calendar::CaldavCalendar;
+use io_webdav::{client::WebdavClient as _, rfc4791::calendar::CaldavCalendar};
 use pimalaya_cli::printer::Printer;
 
 use crate::{caldav::client::CaldavClient, shared::receipt::IdReceipt};
@@ -56,7 +56,7 @@ impl CaldavMkcalendarCommand {
             ..Default::default()
         };
 
-        client.create_calendar(&calendar)?;
+        client.calendar_create(&calendar)?;
 
         printer.out(IdReceipt {
             id: self.id,

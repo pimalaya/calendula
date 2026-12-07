@@ -11,7 +11,7 @@ use io_jmap::{
     calendars::{
         calendar::set::JmapCalendarSetItemError, calendar_event::set::JmapCalendarEventSetItemError,
     },
-    client::JmapClientStdError,
+    client::JmapClientError,
     rfc8620::{error::JmapMethodError, send::JmapSendError},
 };
 
@@ -101,8 +101,8 @@ pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<
         return Some(ErrorCode::PermissionDenied);
     }
 
-    let send = match cause.downcast_ref::<JmapClientStdError>() {
-        Some(JmapClientStdError::Send(err)) => err,
+    let send = match cause.downcast_ref::<JmapClientError>() {
+        Some(JmapClientError::Send(err)) => err,
         Some(_) => return None,
         None => cause.downcast_ref::<JmapSendError>()?,
     };

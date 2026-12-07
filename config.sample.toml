@@ -27,7 +27,7 @@ default = true			# the account commands run on without -a
 #caldav.auth.bearer.token.command = "exit 127"	# HTTP Bearer, prints a token such as an OAuth 2.0 one
 
 # Network, the same keys under jmap, gcal and msgraph
-#caldav.alpn = ["http/1.1"]			# the ALPN ids rustls offers, empty for none
+#caldav.alpn = ["http/1.1"]			# the ALPN ids the handshake offers, empty for none
 #caldav.tls.cert = "/path/to/cert.pem"		# the tls keys, for CalDAV alone, field by field
 #caldav.proxy.url = "socks5h://localhost:1080"	# the proxy keys, for CalDAV alone
 

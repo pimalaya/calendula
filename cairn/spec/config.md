@@ -93,9 +93,19 @@ Every network backend block SHALL take a `tls` table spelled as pimalaya-config'
 - THEN that backend runs native-tls trusting `/dav.pem` and presenting the account's client certificate, and every other network backend of the account native-tls trusting `/ca.pem`
 
 ### Requirement: A proxy is set per account and per backend
-An account's `proxy` SHALL apply to every network backend of that account (CalDAV, JMAP, Google Calendar, Microsoft Graph) whose own block names no `proxy`, and a backend's own `proxy` SHALL win over it. With neither, the connection SHALL read the `all_proxy` and `https_proxy` environment variables, honouring `no_proxy`.
+An account's `proxy` SHALL apply to every network backend of that account (CalDAV, JMAP, Google Calendar, Microsoft Graph) whose own block names no `proxy`, and a backend's own `proxy` SHALL win over it. With neither, the connection SHALL read the first variable set among `all_proxy`, `ALL_PROXY`, `https_proxy` and `HTTPS_PROXY`, an empty one counting as unset, honouring `no_proxy`; a first variable whose value is no proxy URL SHALL fail the connection, naming the variable and never its credentials, rather than fall through to the next variable or to a direct connection.
 
-`proxy.url` SHALL take `socks5://`, `socks5h://` or `http://`. `proxy.username` and `proxy.password` SHALL override the URL's user info, the password being a secret like any credential; a password without a username SHALL be rejected.
+`proxy.url` SHALL take `socks5://`, `socks5h://` or `http://`. An `https://` URL SHALL be refused, in `proxy.url` and in the environment alike, saying that TLS to the proxy is not supported: taking it as plain HTTP would send credentials believed encrypted in clear. A port the URL names SHALL be the port reached. The user info of the URL SHALL be percent-decoded before it authenticates, and credentials that could never authenticate (a SOCKS5 username or password outside 1 to 255 bytes, a missing password included; an HTTP username holding a colon) SHALL fail. `proxy.username` and `proxy.password` SHALL override the URL's user info, the password being a secret like any credential; a password without a username SHALL be rejected.
+
+#### Scenario: An https proxy
+- GIVEN `proxy.url = "https://proxy.corp:3128"`
+- WHEN `calendula --json account check` runs on an account with a network backend
+- THEN that backend's row reads `"ok": false`, its error saying a proxy speaking plain HTTP is named `http://`, and nothing is connected
+
+#### Scenario: A mistyped proxy variable
+- GIVEN `all_proxy=htp://proxy.corp:3128` and an account naming no `proxy`
+- WHEN a command connects
+- THEN it fails naming `all_proxy`, and no direct connection is opened
 
 ### Requirement: Credentials nest under `auth`
 Every backend that authenticates SHALL carry its credentials under an `auth` sub-block, so the same concept is spelled the same way across the Pimalaya CLIs: `caldav.auth.basic.password`, `gcal.auth.token`, as cardamum spells `people.auth.token` and `msgraph.auth.token`.
@@ -170,7 +180,7 @@ The resolver holds plaintext for as long as it lives, so it SHALL be built where
 A caller opening a single backend SHALL keep resolving through a resolver of its own, so the shape stays the same everywhere and nothing outlives its account.
 
 ### Requirement: A backend names the ALPN it offers
-A backend whose protocol pins an HTTP version SHALL expose an `alpn` key, a list of identifiers offered during the TLS handshake. Unset offers the protocol default, an explicit empty list skips ALPN negotiation and a non-empty list replaces the default.
+A backend whose protocol pins an HTTP version SHALL expose an `alpn` key, a list of identifiers offered during the TLS handshake, under rustls and native-tls alike. Unset offers the protocol default, an explicit empty list skips ALPN negotiation and a non-empty list replaces the default.
 
 `caldav.alpn`, `jmap.alpn`, `gcal.alpn` and `msgraph.alpn` default to `http/1.1`, the only version io-http speaks.
 

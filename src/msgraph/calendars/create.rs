@@ -4,7 +4,9 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_msgraph::v1::{field::MsgraphField, rest::users::calendars::MsgraphCalendar};
+use io_msgraph::v1::{
+    client::MsgraphClient as _, field::MsgraphField, rest::users::calendars::MsgraphCalendar,
+};
 use pimalaya_cli::printer::Printer;
 
 use crate::msgraph::{calendars::render::MsgraphCalendarOutput, client::MsgraphClient};

@@ -8,7 +8,7 @@ use std::fmt;
 use anyhow::Result;
 use chrono::NaiveDate;
 use clap::Parser;
-use io_gcal::v3::rest::events::instances::GcalEventInstancesParams;
+use io_gcal::v3::rest::events::instances::GcalEventInstanceListParams;
 use pimalaya_cli::{
     listing::{Listing, ListingPage},
     printer::Printer,
@@ -72,7 +72,7 @@ impl GcalInstancesCommand {
         let time_min = range.start.as_deref().map(render::rfc3339);
         let time_max = range.end.as_deref().map(render::rfc3339);
 
-        let params = GcalEventInstancesParams {
+        let params = GcalEventInstanceListParams {
             time_min: time_min.as_deref(),
             time_max: time_max.as_deref(),
             show_deleted: self.show_deleted,

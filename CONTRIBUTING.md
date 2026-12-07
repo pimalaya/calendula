@@ -23,16 +23,18 @@ Each backend sits behind its own cargo feature, and a network backend needs one 
 
 | Feature       | What it pulls in                                                          |
 |---------------|---------------------------------------------------------------------------|
-| `caldav`      | io-webdav and io-http: the CalDAV backend                                 |
-| `jmap`        | io-jmap and ical-rs's JSCalendar conversion: the JMAP for Calendars backend |
-| `gcal`        | io-gcal: the Google Calendar API v3 backend and its iCalendar projection  |
-| `msgraph`     | io-msgraph: the Microsoft Graph calendar backend and its iCalendar projection |
-| `vdir`        | io-vdir: the local vdir home                                              |
-| `pimdir`      | io-pimdir with its search index: the local pimdir store                   |
-| `rustls-ring` | Rustls with the ring crypto provider, the default TLS provider            |
-| `rustls-aws`  | Rustls with the aws-lc crypto provider                                    |
-| `native-tls`  | the platform TLS stack                                                    |
+| `caldav`      | io-webdav (`client`) on the HTTP host: the CalDAV backend                 |
+| `jmap`        | io-jmap (`client`) on the HTTP host and ical-rs's JSCalendar conversion: the JMAP for Calendars backend |
+| `gcal`        | io-gcal (`client`) on the HTTP host: the Google Calendar API v3 backend and its iCalendar projection |
+| `msgraph`     | io-msgraph (`client`) on the HTTP host: the Microsoft Graph calendar backend and its iCalendar projection |
+| `vdir`        | io-vdir (`client`) on pimalaya-stream's `FsHost`: the local vdir home     |
+| `pimdir`      | io-pimdir with its search index: the local pimdir store, its own blocking client |
+| `rustls-ring` | Rustls with the ring crypto provider, the default TLS provider, on pimalaya-stream alone |
+| `rustls-aws`  | Rustls with the aws-lc crypto provider, on pimalaya-stream alone          |
+| `native-tls`  | the platform TLS stack, on pimalaya-stream alone                          |
 | `vendored`    | SQLite, and OpenSSL under `native-tls`, built from source rather than linked |
+
+The four network features run io-http's layer over pimalaya-stream's `NetHost` (src/http.rs), the protocol crates taking their `client` feature and never `std`.
 
 A build with no backend compiles too: it serves `account list`, `completion`, `manual` and `json-schema`, the commands needing a backend failing.
 

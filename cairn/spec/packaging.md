@@ -10,12 +10,12 @@ status: current
 The crate SHALL ship a binary only, with no library target. Its architecture document is the src/main.rs header, not a separate file, and the manifest carries no `documentation` field and no docs.rs metadata.
 
 ### Requirement: One cargo feature per backend
-Each backend SHALL sit behind its own cargo feature (`caldav`, `gcal`, `msgraph`, `vdir`, `pimdir`), pulling its io-* crates through `dep:`. A build with none SHALL compile: it serves `account list`, `completion`, `manual` and `json-schema`, and `account check` and the unified commands fail: with `backend-not-built` on an account carrying the block of a backend it leaves out, else no backend matching being configured.
+Each backend SHALL sit behind its own cargo feature (`caldav`, `jmap`, `gcal`, `msgraph`, `vdir`, `pimdir`), pulling its io-* crates through `dep:`. A network backend's feature SHALL turn on pimalaya-stream's `net`, and `vdir` its `fs`, so a build pays for the hosts its backends run on alone. A build with none SHALL compile: it serves `account list`, `completion`, `manual` and `json-schema`, and `account check` and the unified commands fail: with `backend-not-built` on an account carrying the block of a backend it leaves out, else no backend matching being configured.
 
 `gcal` SHALL additionally pull the time zone database its projection mints definitions from, so a build without that backend pays neither the dependency nor its embedded data.
 
 ### Requirement: TLS providers are orthogonal
-`rustls-ring` (the default), `rustls-aws` and `native-tls` SHALL each select a pimalaya-stream provider and forward it to every network dependency, weakly where that dependency is optional. `vendored` SHALL forward the same way.
+`rustls-ring` (the default), `rustls-aws` and `native-tls` SHALL each select a pimalaya-stream provider and forward to pimalaya-stream alone, the protocol crates declaring no TLS feature. `vendored` SHALL forward to pimalaya-stream and, weakly, to io-pimdir.
 
 ### Requirement: Released dependencies, patched only while unreleased
 Dependencies SHALL name released versions. A `[patch.crates-io]` entry is allowed only while a needed change rides unreleased upstream, the cairn change adding it SHALL say what it waits on (Cargo.toml carrying no comment in its dependency or patch sections), and it SHALL be dropped as that crate publishes.
@@ -55,3 +55,14 @@ calendula SHALL build url's IDNA without a Unicode back end, `idna_adapter` bein
 
 ### Requirement: Live provider suites
 The binary SHALL carry one ignored integration suite per provider under tests/ (google.rs for the Google Calendar API and Google CalDAV, microsoft.rs for Microsoft Graph, fastmail.rs for Fastmail CalDAV), run with `--ignored` and sharing tests/common.rs. Each SHALL hold an `anonymous` module that runs every backend the provider offers on a made-up credential and touches no account, its accounts taken from the backend sections of config.sample.toml with the provider's server and auth set over them, so a backend section drifting from the schema fails it, and asserting the exit code of the output contract (3 with the `account check` report, 1 with the failure object) and a message naming the refusal in calendula's words (`HTTP 401`). It MAY hold a `credentialed` module that mints its own token from `CALENDULA_`-prefixed variables and only reads (`account check`, `calendar list`, `event list`), failing naming the variables it misses, which CI runs in the upstream repository only and once its secrets exist; Google's SHALL mint, for the Google Calendar API, a token of `calendar.events` and `calendar.calendarlist.readonly` alone, and, for Google CalDAV, whose server refuses those, a token of the full `calendar` scope alone, its CalDAV tests reading the primary calendar (the CalDAV id `events`). A token or password SHALL reach the binary through a command reading its environment, never argv nor the configuration, and no assertion SHALL print a token, a secret or an event's value. CI SHALL run each suite in its own job at `RUST_LOG=debug` at most, by hand (`workflow_dispatch`) and weekly (Mondays, 04:00 UTC), never on push, a push storm burning the providers' quotas; a release runs them by hand on the commit to tag. A test needing a calendar SHALL NOT create one per run: it SHALL find a long-lived one by a fixed summary, `pimalaya-live-calendula-<purpose>`, one per test needing isolation, create it only when absent, never delete it, and clear the events it owns at its start and end.
+
+### Requirement: calendula is an io-free host
+calendula SHALL run every coroutine of io-webdav, io-jmap, io-gcal, io-msgraph and io-vdir on a host of its own, and src/ SHALL use no std client of a family crate. The four network backends SHALL share one HTTP host type, io-http's `HttpLayer` over pimalaya-stream's `NetHost`, and vdir SHALL run on a host over pimalaya-stream's `FsHost`; each host SHALL implement the client trait of its library (`WebdavClient`, `JmapClient`, `GcalClient`, `MsgraphClient`, `VdirClient`), so a backend calls the library's operations as methods. Those libraries SHALL be taken with their `client` feature and without `std`, so no std client is compiled into the binary. pimdir is the exception: calendula uses io-pimdir's 1.x client as it is and pumps none of its coroutines. io-oauth's std client MAY mint the tokens of the live suites.
+
+#### Scenario: A std client named in src
+- GIVEN a source file naming `WebdavClientStd`, `JmapClientStd`, `GcalClientStd`, `MsgraphClientStd` or `VdirClientStd`
+- WHEN any feature set of the `features` job builds
+- THEN the build fails, the name being behind a feature calendula leaves off
+
+### Requirement: Minimum Rust version
+`rust-version` SHALL be 1.92, the single MSRV of the family's libraries.

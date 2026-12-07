@@ -56,13 +56,14 @@ mod credentialed {
     use std::{
         path::{Path, PathBuf},
         sync::OnceLock,
+        time::Duration,
     };
 
     use io_oauth::{
-        client::Oauth20ClientStd,
+        client::{Oauth20Client, Oauth20ClientStd},
         rfc6749::client_credentials::Oauth20ClientCredentialsRequestParams,
     };
-    use pimalaya_stream::tls::Tls;
+    use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
     use secrecy::{ExposeSecret, SecretString};
     use serde_json::Value;
     use tempfile::TempDir;
@@ -93,16 +94,19 @@ mod credentialed {
             ]);
             let endpoint = format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token");
 
-            let tls = Tls::default();
-            let mut client = Oauth20ClientStd::connect(endpoint.parse().unwrap(), &tls, client_id)
-                .unwrap_or_else(|err| panic!("cannot reach {endpoint}: {err}"));
+            let mut host = NetHost::new(Tls::default(), Proxy::default());
+            let timeout = Some(Duration::from_secs(60));
+            host.set_connect_timeout(timeout);
+            host.set_read_timeout(timeout);
+            host.set_write_timeout(timeout);
+            let mut client = Oauth20ClientStd::new(host, endpoint.parse().unwrap(), client_id);
             client.client_secret = Some(SecretString::from(secret));
 
             let params = Oauth20ClientCredentialsRequestParams {
                 scope: [SCOPE.into()].into(),
             };
 
-            match client.request_client_credentials(params) {
+            match client.client_credentials_request(params) {
                 Ok(Ok(success)) => success.access_token.expose_secret().to_owned(),
                 Ok(Err(err)) => panic!(
                     "token refused: {:?}: {:?}",

@@ -5,7 +5,10 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_gcal::v3::rest::acl::{GcalAclRule, GcalAclScope, GcalAclScopeType};
+use io_gcal::v3::{
+    client::GcalClient as _,
+    rest::acl::{GcalAclRule, GcalAclScope, GcalAclScopeType},
+};
 use pimalaya_cli::{
     error::{CodedError, CommonCode},
     printer::Printer,

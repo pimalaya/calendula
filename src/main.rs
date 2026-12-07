@@ -18,15 +18,24 @@
 //! [`io_pimdir`] the offline store a sync engine fills, its reader, its
 //! producer queueing writes and its search index.
 //!
-//! [`io_http`] is the request and response state machines WebDAV and the REST
-//! clients run on, and `ical` the iCalendar parser and editor.
+//! [`io_http`] is the request and response coroutines WebDAV and the REST
+//! clients run on, with the layer keeping their connections, and `ical`
+//! the iCalendar parser and editor.
 //!
 //! The `pimalaya_cli`, `pimalaya_config` and `pimalaya_stream` toolkits supply
 //! the clap scaffolding, the printer and its plain text shapes, the welcome,
 //! the REPL and MCP core; the TOML loading, the accounts and the secrets;
-//! and the blocking transport with its TLS providers. Every coroutine lives
-//! in those libraries and calendula implements none: all real I/O is
-//! concentrated there.
+//! and the hosts answering network and filesystem requests, with their TLS
+//! providers. Every coroutine lives in those libraries and calendula
+//! implements none.
+//!
+//! calendula is an io-free host: it runs those coroutines on hosts of its
+//! own. [`http`] runs io-http's layer over pimalaya-stream's `NetHost`, one
+//! connection per origin, and serves the four network backends, each
+//! implementing its library's client trait over the context it gives the
+//! host; [`vdir::host`] answers io-vdir's filesystem requests with
+//! pimalaya-stream's `FsHost`; [`net`] holds their one deadline. io-pimdir's
+//! blocking client does its own I/O.
 //!
 //! ## The cross-protocol layer calendula owns
 //!
@@ -221,15 +230,13 @@ mod config;
 mod error;
 #[cfg(feature = "gcal")]
 mod gcal;
-#[cfg(feature = "jmap")]
-mod jmap;
-mod json_schema;
-mod mcp;
-#[cfg(feature = "msgraph")]
-mod msgraph;
-#[cfg(feature = "pimdir")]
-mod pimdir;
-mod repl;
+#[cfg(any(
+    feature = "caldav",
+    feature = "jmap",
+    feature = "gcal",
+    feature = "msgraph"
+))]
+mod http;
 #[cfg(all(
     test,
     any(
@@ -239,7 +246,23 @@ mod repl;
         feature = "msgraph"
     )
 ))]
-mod script;
+mod http_script;
+#[cfg(feature = "jmap")]
+mod jmap;
+mod json_schema;
+mod mcp;
+#[cfg(feature = "msgraph")]
+mod msgraph;
+#[cfg(any(
+    feature = "caldav",
+    feature = "jmap",
+    feature = "gcal",
+    feature = "msgraph"
+))]
+mod net;
+#[cfg(feature = "pimdir")]
+mod pimdir;
+mod repl;
 mod session;
 mod shared;
 #[cfg(feature = "vdir")]

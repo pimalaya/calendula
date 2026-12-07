@@ -5,6 +5,7 @@
 
 use anyhow::Result;
 use clap::Parser;
+use io_gcal::v3::client::GcalClient as _;
 use pimalaya_cli::printer::Printer;
 
 use crate::{gcal::client::GcalClient, shared::receipt::IdReceipt};

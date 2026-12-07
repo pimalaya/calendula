@@ -10,14 +10,19 @@
 //!
 //! [`CalendarTimeRange`]: crate::shared::item::CalendarTimeRange
 
-use std::io;
-
 use anyhow::{Result, anyhow, bail};
 use ical::component::IcalComponentKind;
+use io_free::fs::FsError;
 use io_vdir::{
-    client::{VdirClient, VdirClientError},
+    client::{VdirClient as _, VdirClientError},
     collection::VdirCollection,
-    item::{VdirItem, VdirItemKind, get::VdirItemGetError},
+    item::{
+        VdirItem, VdirItemKind,
+        get::VdirItemGetError,
+        locate::VdirItemLocateOutput,
+        read::VdirItemReadOutput,
+        store::{VdirItemStoreMode, VdirItemStoreOutput},
+    },
     path::VdirPath,
 };
 
@@ -30,12 +35,15 @@ use crate::{
         ical::may_hold_kind,
         item::{CalendarItem, CalendarItemList, CalendarItemQuery},
     },
-    vdir::client::{collection_dir, is_dir_name},
+    vdir::{
+        client::{collection_dir, is_dir_name},
+        host::VdirHost,
+    },
 };
 
 /// The shared-API glue over a vdir home directory.
 pub struct VdirBackend {
-    client: VdirClient,
+    client: VdirHost,
     root: VdirPath,
 }
 
@@ -49,14 +57,14 @@ impl VdirBackend {
         let root = VdirPath::new(config.root.to_string_lossy().into_owned());
 
         Self {
-            client: VdirClient::new(root.clone()),
+            client: VdirHost::new(root.clone()),
             root,
         }
     }
 
     /// Lists every collection directly under the home directory.
     pub fn list_calendars(&mut self) -> Result<Vec<Calendar>> {
-        let collections = self.client.list_collections()?;
+        let collections = self.client.collection_list()?;
         Ok(collections.into_iter().map(calendar_from).collect())
     }
 
@@ -95,7 +103,7 @@ impl VdirBackend {
             color: color.map(str::to_owned),
         };
 
-        self.client.create_collection(collection)?;
+        self.client.collection_create(&collection)?;
         Ok(id.to_owned())
     }
 
@@ -107,7 +115,7 @@ impl VdirBackend {
         let path = self.calendar_path(id)?;
         let mut collection = self
             .client
-            .list_collections()?
+            .collection_list()?
             .into_iter()
             .find(|collection| collection.path == path)
             .ok_or_else(|| calendar_not_found(format!("Calendar `{id}` not found")))?;
@@ -124,13 +132,14 @@ impl VdirBackend {
             collection.color = color;
         }
 
-        self.client.update_collection(collection)?;
+        self.client.collection_update(&collection)?;
         Ok(())
     }
 
     /// Recursively removes the collection directory.
     pub fn delete_calendar(&mut self, id: &str) -> Result<()> {
-        self.client.delete_collection(self.calendar_path(id)?)?;
+        let path = self.calendar_path(id)?;
+        self.client.collection_delete(&path)?;
         Ok(())
     }
 
@@ -146,7 +155,10 @@ impl VdirBackend {
         query: CalendarItemQuery<'_>,
     ) -> Result<CalendarItemList> {
         let path = self.calendar_path(calendar_id)?;
-        let (items, unread) = self.client.list_readable_items(path)?;
+        let VdirItemReadOutput {
+            items,
+            unreadable: unread,
+        } = self.client.item_list_read_readable(&path)?;
 
         let items: Vec<CalendarItem> = items
             .into_iter()
@@ -160,7 +172,7 @@ impl VdirBackend {
             0 => unread
                 .into_iter()
                 .filter(|(entry, err)| {
-                    entry.kind == VdirItemKind::Ical && err.kind() != io::ErrorKind::NotFound
+                    entry.kind == VdirItemKind::Ical && !matches!(err, FsError::NotFound)
                 })
                 .map(|(entry, err)| {
                     let path = entry.path;
@@ -184,7 +196,7 @@ impl VdirBackend {
         let path = self.calendar_path(calendar_id)?;
         let item = self
             .client
-            .get_item(path, item_id)
+            .item_get(&path, item_id)
             .map_err(unreadable)
             .map_err(|err| error::read_failed(err, item_id, calendar_id))?;
 
@@ -194,9 +206,10 @@ impl VdirBackend {
     /// Writes new bytes under a freshly minted id.
     pub fn create_item(&mut self, calendar_id: &str, contents: Vec<u8>) -> Result<String> {
         let path = self.calendar_path(calendar_id)?;
-        let (id, _) = self
-            .client
-            .store_item(path, None, VdirItemKind::Ical, contents)?;
+        let mode = VdirItemStoreMode::Replace;
+        let VdirItemStoreOutput { id, .. } =
+            self.client
+                .item_store(&path, None, VdirItemKind::Ical, contents, mode)?;
         Ok(id)
     }
 
@@ -213,9 +226,14 @@ impl VdirBackend {
         _if_match: Option<&str>,
     ) -> Result<()> {
         let path = self.calendar_path(calendar_id)?;
-        let (_, kind) = self.client.locate_item(path.clone(), item_id)?;
-        self.client
-            .store_item(path, Some(item_id.to_owned()), kind, contents)?;
+        let VdirItemLocateOutput { kind, .. } = self.client.item_locate(&path, item_id)?;
+        self.client.item_store(
+            &path,
+            Some(item_id),
+            kind,
+            contents,
+            VdirItemStoreMode::Replace,
+        )?;
         Ok(())
     }
 
@@ -234,7 +252,7 @@ impl VdirBackend {
             ));
         }
         let path = self.calendar_path(calendar_id)?;
-        self.client.delete_item(path, item_id)?;
+        self.client.item_delete(&path, item_id)?;
         Ok(())
     }
 
@@ -287,8 +305,8 @@ fn is_kind(item: &CalendarItem, kind: Option<IcalComponentKind>) -> bool {
 /// `event-unreadable`, its `io::Error` kept in the message.
 fn unreadable(err: VdirClientError) -> anyhow::Error {
     match err {
-        VdirClientError::FileRead { .. }
-        | VdirClientError::VdirItemGet(VdirItemGetError::Unreadable(_)) => {
+        VdirClientError::ItemGet(VdirItemGetError::Fs(_))
+        | VdirClientError::ItemGet(VdirItemGetError::Unreadable(_)) => {
             recoded(ErrorCode::EventUnreadable, err)
         }
         err => err.into(),

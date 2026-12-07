@@ -7,7 +7,7 @@ use std::fmt;
 
 use anyhow::Result;
 use clap::Parser;
-use io_gcal::v3::rest::calendar_list::list::GcalCalendarListListParams;
+use io_gcal::v3::rest::calendar_list::list::GcalCalendarListEntryListParams;
 use pimalaya_cli::{
     fields::Fields,
     printer::Printer,
@@ -42,7 +42,7 @@ pub struct GcalCalendarListCommand {
 
 impl GcalCalendarListCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: GcalClient) -> Result<()> {
-        let params = GcalCalendarListListParams {
+        let params = GcalCalendarListEntryListParams {
             show_hidden: self.show_hidden,
             ..Default::default()
         };
@@ -118,14 +118,14 @@ impl fmt::Display for GcalCalendarListOutput {
 
 #[cfg(test)]
 mod tests {
-    use io_gcal::v3::client::GcalClientStd;
     use pimalaya_cli::printer::CapturePrinter;
     use serde_json::json;
 
     use super::*;
     use crate::{
         account::context::Account,
-        script::{self, Script},
+        gcal::client::GcalHost,
+        http_script::{self, Script},
     };
 
     /// Every entry of every page prints as Google sent it, a key calendula
@@ -148,11 +148,11 @@ mod tests {
         let second = json!({"items": [home]}).to_string();
 
         let (script, requests) = Script::new([
-            script::response(200, "application/json", &first),
-            script::response(200, "application/json", &second),
+            http_script::response(200, "application/json", &first),
+            http_script::response(200, "application/json", &second),
         ]);
         let client = GcalClient::new(
-            GcalClientStd::new(script, "made-up"),
+            GcalHost::scripted_token(script, "made-up"),
             "perso".into(),
             Account::default(),
         );

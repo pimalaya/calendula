@@ -24,14 +24,14 @@
 use anyhow::{Context, Result, bail};
 use ical::component::IcalComponentKind;
 use io_gcal::v3::{
-    client::GcalClientStd,
+    client::GcalClient,
     rest::{
-        calendar_list::{GcalCalendarListEntry, list::GcalCalendarListListParams},
+        calendar_list::{GcalCalendarListEntry, list::GcalCalendarListEntryListParams},
         calendars::GcalCalendar,
         events::{
             GcalEvent, GcalEventStatus, GcalSendUpdates, ical::GcalEventSeries,
             import::GcalEventImportParams, insert::GcalEventInsertParams,
-            instances::GcalEventInstancesParams, list::GcalEventsListParams,
+            instances::GcalEventInstanceListParams, list::GcalEventListParams,
             update::GcalEventUpdateParams,
         },
     },
@@ -44,7 +44,7 @@ use crate::{
     config::GcalConfig,
     error::{ErrorCode, event_not_found},
     gcal::{
-        client::{connect, invalid_event, item_refusal},
+        client::{GcalHost, connect, invalid_event, item_refusal},
         render::rfc3339,
     },
     shared::{
@@ -60,7 +60,7 @@ const PAGE_SIZE: u32 = 250;
 
 /// The shared-API glue over a connected Google Calendar client.
 pub struct GcalBackend {
-    client: GcalClientStd,
+    client: GcalHost,
 }
 
 impl GcalBackend {
@@ -83,11 +83,11 @@ impl GcalBackend {
         let mut page_token: Option<String> = None;
 
         loop {
-            let params = GcalCalendarListListParams {
+            let params = GcalCalendarListEntryListParams {
                 page_token: page_token.as_deref(),
                 ..Default::default()
             };
-            let page = self.client.calendar_list_list(&params)?.response;
+            let page = self.client.calendar_list_entry_list(&params)?;
 
             calendars.extend(page.items.into_iter().map(calendar_from));
 
@@ -118,7 +118,7 @@ impl GcalBackend {
             ..Default::default()
         };
 
-        let created = self.client.calendar_insert(&calendar)?.response;
+        let created = self.client.calendar_insert(&calendar)?;
         let created_id = created.id.unwrap_or_default();
 
         if let Some(id) = id.filter(|id| *id != created_id) {
@@ -206,7 +206,7 @@ impl GcalBackend {
         let mut page_token: Option<String> = None;
 
         loop {
-            let params = GcalEventsListParams {
+            let params = GcalEventListParams {
                 max_results: Some(PAGE_SIZE),
                 page_token: page_token.as_deref(),
                 time_min: time_min.as_deref(),
@@ -214,7 +214,7 @@ impl GcalBackend {
                 ical_uid,
                 ..Default::default()
             };
-            let current = self.client.events_list(calendar_id, &params)?.response;
+            let current = self.client.event_list(calendar_id, &params)?;
 
             events.extend(current.items);
 
@@ -258,8 +258,7 @@ impl GcalBackend {
         let event = self
             .client
             .event_get(calendar_id, item_id, None, None)
-            .map_err(item_refusal)?
-            .response;
+            .map_err(item_refusal)?;
 
         if event.status == Some(GcalEventStatus::Cancelled) {
             return Err(event_not_found(format!(
@@ -290,13 +289,13 @@ impl GcalBackend {
         let mut page_token: Option<String> = None;
 
         loop {
-            let params = GcalEventsListParams {
+            let params = GcalEventListParams {
                 max_results: Some(PAGE_SIZE),
                 page_token: page_token.as_deref(),
                 ical_uid: Some(uid),
                 ..Default::default()
             };
-            let current = self.client.events_list(calendar_id, &params)?.response;
+            let current = self.client.event_list(calendar_id, &params)?;
 
             exceptions.extend(
                 current
@@ -377,7 +376,7 @@ impl GcalBackend {
             }
         };
 
-        let id = created.response.id.unwrap_or_default();
+        let id = created.id.unwrap_or_default();
 
         if let Err(err) = self.change_instances(calendar_id, &id, &series.instances, mails) {
             if let Err(undo) = self.client.event_delete(calendar_id, &id, mails, None) {
@@ -398,13 +397,13 @@ impl GcalBackend {
         let mut page_token: Option<String> = None;
 
         loop {
-            let params = GcalEventsListParams {
+            let params = GcalEventListParams {
                 max_results: Some(PAGE_SIZE),
                 page_token: page_token.as_deref(),
                 ical_uid: Some(uid),
                 ..Default::default()
             };
-            let current = self.client.events_list(calendar_id, &params)?.response;
+            let current = self.client.event_list(calendar_id, &params)?;
 
             let master = current
                 .items
@@ -512,7 +511,7 @@ impl GcalBackend {
         let mut page_token: Option<String> = None;
 
         loop {
-            let params = GcalEventInstancesParams {
+            let params = GcalEventInstanceListParams {
                 time_min: Some(&window.0),
                 time_max: Some(&window.1),
                 page_token: page_token.as_deref(),
@@ -520,9 +519,8 @@ impl GcalBackend {
             };
             let page = self
                 .client
-                .event_instances(calendar_id, master_id, &params)
-                .map_err(item_refusal)?
-                .response;
+                .event_instance_list(calendar_id, master_id, &params)
+                .map_err(item_refusal)?;
 
             let listed = page
                 .items
@@ -759,40 +757,10 @@ fn item_from(calendar_id: &str, event: &GcalEvent, exceptions: &[&GcalEvent]) ->
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::VecDeque,
-        io::{Read, Result as IoResult, Write},
-    };
-
     use super::*;
     use io_gcal::v3::rest::events::{GcalEventAttendee, GcalEventDateTime, GcalEventPerson};
 
-    use crate::shared::event::Event;
-
-    /// A stream answering each read with the next canned response.
-    struct Scripted {
-        responses: VecDeque<Vec<u8>>,
-        written: Vec<u8>,
-    }
-
-    impl Read for Scripted {
-        fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
-            let response = self.responses.pop_front().unwrap_or_default();
-            buf[..response.len()].copy_from_slice(&response);
-            Ok(response.len())
-        }
-    }
-
-    impl Write for Scripted {
-        fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
-            self.written.extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> IoResult<()> {
-            Ok(())
-        }
-    }
+    use crate::{http_script::Script, shared::event::Event};
 
     /// A backend whose server answers 200 with each of `bodies` in turn.
     fn backend(bodies: &[&str]) -> GcalBackend {
@@ -800,13 +768,10 @@ mod tests {
             let len = body.len();
             format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n{body}").into_bytes()
         };
-        let stream = Scripted {
-            responses: bodies.iter().map(response).collect(),
-            written: Vec::new(),
-        };
+        let (script, _) = Script::new(bodies.iter().map(response));
 
         GcalBackend {
-            client: GcalClientStd::new(stream, "made-up"),
+            client: GcalHost::scripted_token(script, "made-up"),
         }
     }
 
@@ -816,13 +781,10 @@ mod tests {
             let len = body.len();
             format!("HTTP/1.1 {status} Answer\r\nContent-Length: {len}\r\n\r\n{body}").into_bytes()
         };
-        let stream = Scripted {
-            responses: answers.iter().map(response).collect(),
-            written: Vec::new(),
-        };
+        let (script, _) = Script::new(answers.iter().map(response));
 
         GcalBackend {
-            client: GcalClientStd::new(stream, "made-up"),
+            client: GcalHost::scripted_token(script, "made-up"),
         }
     }
 
@@ -835,9 +797,9 @@ mod tests {
 
     /// What `backend` wrote to its scripted server.
     fn written(backend: &mut GcalBackend) -> String {
-        let stream = backend.client.stream.as_any_mut();
-        let stream = stream.downcast_mut::<Scripted>().unwrap();
-        String::from_utf8_lossy(&stream.written).into_owned()
+        let requests = backend.client.sent();
+        let requests = requests.lock().unwrap();
+        String::from_utf8_lossy(&requests.concat()).into_owned()
     }
 
     /// CAL-11: a refusal knowable before any request sends none.

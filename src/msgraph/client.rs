@@ -1,21 +1,23 @@
 //! # Microsoft Graph client
 //!
-//! calendula's wrapper around [`io_msgraph`]'s std client, building a
-//! connected client from a [`MsgraphConfig`] for the backend and the
-//! `msgraph` commands alike.
+//! calendula's HTTP host serving Microsoft Graph, built from a
+//! [`MsgraphConfig`] for the backend and the `msgraph` commands alike: the
+//! host implements io-msgraph's [`MsgraphClientMethods`] over the
+//! credential and the user its [`MsgraphContext`] holds.
 
 use std::{
     ops::{Deref, DerefMut},
     path::PathBuf,
+    pin::pin,
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use io_msgraph::v1::{
-    client::{MsgraphClientStd, MsgraphClientStdConnectOptions, MsgraphClientStdError},
-    send::{MSGRAPH_API_BASE, MsgraphSend},
+    client::{MsgraphClient as MsgraphClientMethods, MsgraphClientError},
+    send::{MSGRAPH_API_BASE, MsgraphRequest},
 };
 use pimalaya_config::secret::SecretResolver;
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use url::Url;
 
@@ -23,16 +25,61 @@ use crate::{
     cli::resolve_account,
     config::{MsgraphConfig, ProxyConfig, default_msgraph_alpn},
     error::{ErrorCode, recoded},
+    http::HttpHost,
 };
 
-/// A connected Graph client, for the protocol-specific subcommands.
+/// calendula's HTTP host serving Microsoft Graph.
+pub type MsgraphHost = HttpHost<MsgraphContext>;
+
+/// What io-msgraph's client trait reads off the host.
+pub struct MsgraphContext {
+    /// The `Authorization` header value every request carries (`Bearer
+    /// <token>`).
+    pub http_auth: SecretString,
+    /// The calendars owner: `me`, a user id or a principal name.
+    pub user_id: String,
+}
+
+impl MsgraphClientMethods for MsgraphHost {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, MsgraphClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        MsgraphClientError: From<E>,
+    {
+        let coroutine = pin!(coroutine);
+        Ok(self.pump(coroutine)?)
+    }
+
+    fn http_auth(&self) -> &SecretString {
+        &self.context.http_auth
+    }
+
+    fn user_id(&self) -> &str {
+        &self.context.user_id
+    }
+}
+
+#[cfg(test)]
+impl MsgraphHost {
+    /// A host over `script` sending `token` for the calendars of `me`.
+    pub fn scripted_me(script: crate::http_script::Script, token: &str) -> Self {
+        let context = MsgraphContext {
+            http_auth: SecretString::from(format!("Bearer {token}")),
+            user_id: String::from("me"),
+        };
+
+        Self::scripted(script, context)
+    }
+}
+
+/// A Graph host, for the protocol-specific subcommands.
 pub struct MsgraphClient {
-    inner: MsgraphClientStd,
+    inner: MsgraphHost,
 }
 
 impl MsgraphClient {
-    /// Wraps an already-connected client.
-    pub fn new(inner: MsgraphClientStd) -> Self {
+    /// Wraps a Graph host.
+    pub fn new(inner: MsgraphHost) -> Self {
         Self { inner }
     }
 }
@@ -47,20 +94,20 @@ impl MsgraphClient {
                 .path_segments_mut()
                 .map_err(|()| anyhow!("Cannot build a Graph URL"))?;
             path.pop_if_empty();
-            match self.user_id.as_str() {
+            match self.context.user_id.as_str() {
                 "me" => path.push("me"),
                 user => path.push("users").push(user),
             };
             path.extend(segments);
         }
 
-        let auth = self.auth.clone();
-        Ok(self.run(MsgraphSend::<Value>::get(&auth, url))?.response)
+        let auth = self.context.http_auth.clone();
+        Ok(self.raw::<Value>(MsgraphRequest::get(&auth, url))?.response)
     }
 }
 
 impl Deref for MsgraphClient {
-    type Target = MsgraphClientStd;
+    type Target = MsgraphHost;
 
     fn deref(&self) -> &Self::Target {
         &self.inner
@@ -73,7 +120,8 @@ impl DerefMut for MsgraphClient {
     }
 }
 
-/// Loads the configuration, picks the active account, then connects.
+/// Loads the configuration, picks the active account, then opens the
+/// host.
 ///
 /// Bails when the account carries no `[msgraph]` block.
 pub fn build_msgraph_client(
@@ -91,25 +139,27 @@ pub fn build_msgraph_client(
     Ok(MsgraphClient::new(inner))
 }
 
-/// Connects to Microsoft Graph with the configured bearer token, resolved
-/// through `resolver` so a command another backend of the same account
-/// names too is spawned once.
-pub fn connect(config: &MsgraphConfig, resolver: &mut SecretResolver) -> Result<MsgraphClientStd> {
+/// Opens a host sending the configured bearer token, resolved through
+/// `resolver` so a command another backend of the same account names too
+/// is spawned once.
+///
+/// The connection opens at the first request.
+pub fn connect(config: &MsgraphConfig, resolver: &mut SecretResolver) -> Result<MsgraphHost> {
     let token = resolver.resolve(config.auth.token.clone())?;
     let alpn = config.alpn.clone().unwrap_or_else(default_msgraph_alpn);
-    let options = MsgraphClientStdConnectOptions {
-        tls: config.tls.clone().into_tls(alpn),
-        proxy: ProxyConfig::resolve(config.proxy.clone(), resolver)?,
+    let tls = config.tls.clone().into_tls(alpn);
+    let proxy = ProxyConfig::resolve(config.proxy.clone(), resolver)?;
+    let context = MsgraphContext {
+        http_auth: SecretString::from(format!("Bearer {}", token.expose_secret())),
         user_id: config.user_id.clone(),
     };
 
-    MsgraphClientStd::connect(token.expose_secret(), options)
-        .context("Cannot connect to Microsoft Graph")
+    Ok(MsgraphHost::new(tls, proxy, context))
 }
 
 /// The failure of a request naming one event: `event-not-found` when Graph
 /// holds no such event ([`is_missing`]), its message kept.
-pub fn event_refusal(err: MsgraphClientStdError) -> anyhow::Error {
+pub fn event_refusal(err: MsgraphClientError) -> anyhow::Error {
     match is_missing(&err) {
         true => recoded(ErrorCode::EventNotFound, err),
         false => err.into(),
@@ -119,9 +169,9 @@ pub fn event_refusal(err: MsgraphClientStdError) -> anyhow::Error {
 /// `err` coded by `refusal` when it is Graph's answer, else as it is.
 pub fn coded(
     err: anyhow::Error,
-    refusal: fn(MsgraphClientStdError) -> anyhow::Error,
+    refusal: fn(MsgraphClientError) -> anyhow::Error,
 ) -> anyhow::Error {
-    match err.downcast::<MsgraphClientStdError>() {
+    match err.downcast::<MsgraphClientError>() {
         Ok(err) => refusal(err),
         Err(err) => err,
     }
@@ -129,7 +179,7 @@ pub fn coded(
 
 /// The failure of a request naming one calendar: `calendar-not-found` when
 /// Graph holds no such calendar ([`is_missing`]), its message kept.
-pub fn calendar_refusal(err: MsgraphClientStdError) -> anyhow::Error {
+pub fn calendar_refusal(err: MsgraphClientError) -> anyhow::Error {
     match is_missing(&err) {
         true => recoded(ErrorCode::CalendarNotFound, err),
         false => err.into(),
@@ -139,8 +189,8 @@ pub fn calendar_refusal(err: MsgraphClientStdError) -> anyhow::Error {
 /// Whether a request naming one resource found none: a 404, or the 400
 /// Graph answers an id it reads as no id of its own
 /// (`ErrorInvalidIdMalformed`).
-pub fn is_missing(err: &MsgraphClientStdError) -> bool {
-    let MsgraphClientStdError::Send(send) = err else {
+pub fn is_missing(err: &MsgraphClientError) -> bool {
+    let MsgraphClientError::Send(send) = err else {
         return false;
     };
 
@@ -152,29 +202,30 @@ pub fn is_missing(err: &MsgraphClientStdError) -> bool {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use io_msgraph::v1::client::MsgraphClientStd;
+    use io_msgraph::v1::{client::MsgraphClient as _, send::MsgraphRequest};
     use pimalaya_cli::printer::CapturePrinter;
-    use serde_json::json;
+    use serde_json::{Value, json};
+    use url::Url;
 
     use crate::{
         error::{self, ErrorCode},
+        http_script::{self, Script},
         msgraph::{
             calendars::{get::MsgraphCalendarGetCommand, list::MsgraphCalendarListCommand},
-            client::MsgraphClient,
+            client::{MsgraphClient, MsgraphHost},
             events::{
                 delete::MsgraphEventDeleteCommand, delta::MsgraphEventDeltaCommand,
                 get::MsgraphEventGetCommand, list::MsgraphEventListCommand,
             },
         },
-        script::{self, Script},
     };
 
     /// The client over a Graph server answering `status` with an error
     /// envelope of `code`.
     fn refusing(status: u16, code: &str) -> MsgraphClient {
         let body = json!({"error": {"code": code, "message": "Refused"}}).to_string();
-        let (script, _) = Script::new([script::response(status, "application/json", &body)]);
-        MsgraphClient::new(MsgraphClientStd::new(script, "token", Default::default()))
+        let (script, _) = Script::new([http_script::response(status, "application/json", &body)]);
+        MsgraphClient::new(MsgraphHost::scripted_me(script, "token"))
     }
 
     /// A command naming an event Graph does not hold carries
@@ -227,17 +278,17 @@ mod tests {
 
     /// The client over a Graph server answering each of `bodies` 200, and
     /// the requests it receives.
-    fn answering(bodies: &[&str]) -> (MsgraphClient, script::Requests) {
+    fn answering(bodies: &[&str]) -> (MsgraphClient, http_script::Requests) {
         let answers = bodies
             .iter()
-            .map(|body| script::response(200, "application/json", body));
+            .map(|body| http_script::response(200, "application/json", body));
         let (script, requests) = Script::new(answers);
-        let client = MsgraphClient::new(MsgraphClientStd::new(script, "token", Default::default()));
+        let client = MsgraphClient::new(MsgraphHost::scripted_me(script, "token"));
         (client, requests)
     }
 
     /// The request line of the `n`th request.
-    fn request_line(requests: &script::Requests, n: usize) -> String {
+    fn request_line(requests: &http_script::Requests, n: usize) -> String {
         let requests = requests.lock().unwrap();
         let request = String::from_utf8_lossy(&requests[n]).into_owned();
         request.lines().next().unwrap_or_default().to_owned()
@@ -310,5 +361,55 @@ mod tests {
         assert_eq!(json["nextPage"], json!(null), "{json}");
         assert_eq!(json["@odata.deltaLink"], DELTA, "{json}");
         assert!(request_line(&requests, 0).contains("skiptoken=X"));
+    }
+
+    /// A `GET` lost with its kept connection is sent again once, on a fresh
+    /// one, which answers it.
+    #[test]
+    fn a_read_lost_with_its_connection_is_sent_again() {
+        let calendars = || http_script::response(200, "application/json", r#"{"value":[]}"#);
+        let (script, sent) = Script::new([calendars(), Vec::new(), calendars()]);
+        let endpoints = script.endpoints();
+        let mut client = MsgraphClient::new(MsgraphHost::scripted_me(script, "token"));
+
+        client.raw_get(&["calendars"]).unwrap();
+        client.raw_get(&["calendars"]).unwrap();
+
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[2], sent[1]);
+        let request = String::from_utf8_lossy(&sent[2]);
+        assert!(
+            request.starts_with("GET /v1.0/me/calendars HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert_eq!(endpoints.lock().unwrap().len(), 2);
+    }
+
+    /// A `POST` lost with its kept connection fails with its network error,
+    /// written once: its first attempt may have landed.
+    #[test]
+    fn a_write_lost_with_its_connection_is_not_sent_again() {
+        let calendars = http_script::response(200, "application/json", r#"{"value":[]}"#);
+        let (script, sent) = Script::new([calendars, Vec::new()]);
+        let endpoints = script.endpoints();
+        let mut client = MsgraphClient::new(MsgraphHost::scripted_me(script, "token"));
+
+        client.raw_get(&["calendars"]).unwrap();
+
+        let url = Url::parse("https://graph.microsoft.com/v1.0/me/calendars").unwrap();
+        let auth = client.context.http_auth.clone();
+        let body = json!({"name": "Work"});
+        let create = MsgraphRequest::post_json(&auth, url, &body).unwrap();
+        assert!(client.raw::<Value>(create).is_err());
+
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        let request = String::from_utf8_lossy(&sent[1]);
+        assert!(
+            request.starts_with("POST /v1.0/me/calendars HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert_eq!(endpoints.lock().unwrap().len(), 1);
     }
 }

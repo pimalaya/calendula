@@ -7,6 +7,7 @@ use core::fmt;
 
 use anyhow::Result;
 use clap::Parser;
+use io_webdav::client::WebdavClient as _;
 use pimalaya_cli::{printer::Printer, sanitize};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -49,11 +50,11 @@ impl CaldavPutCommand {
         let contents = read_source(&self.ical)?;
 
         let (id, etag) = if self.if_none_match.is_some() {
-            let created = client.create_item(&self.calendar_id, &self.item_id, contents)?;
+            let created = client.item_create(&self.calendar_id, &self.item_id, contents)?;
             (created.id, created.etag)
         } else {
             let updated = client
-                .update_item(
+                .item_update(
                     &self.calendar_id,
                     &self.item_id,
                     contents,

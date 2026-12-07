@@ -6,7 +6,10 @@
 use anyhow::Result;
 use chrono::NaiveDate;
 use clap::Parser;
-use io_webdav::rfc4918::{escape_attr, escape_text};
+use io_webdav::{
+    client::WebdavClient as _,
+    rfc4918::{escape_attr, escape_text},
+};
 use jiff::tz::TimeZone;
 use pimalaya_cli::printer::Printer;
 
@@ -76,7 +79,7 @@ pub struct CaldavReportQueryCommand {
 impl CaldavReportQueryCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: CaldavClient) -> Result<()> {
         let filter = self.comp_filter(&local_zone())?;
-        let ok = client.list_items(&self.calendar_id, &filter)?;
+        let ok = client.item_list(&self.calendar_id, &filter)?;
 
         let output = CaldavItemEntriesOutput {
             rows: ok.items.into_iter().map(EntryRow::from).collect(),

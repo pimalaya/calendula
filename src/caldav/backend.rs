@@ -1,7 +1,7 @@
 //! # CalDAV backend
 //!
-//! The shared-API adapter over a connected [`WebdavClientStd`], whose
-//! calendar home-set is already resolved. It projects RFC 4791
+//! The shared-API adapter over calendula's CalDAV host ([`CaldavHost`]),
+//! whose calendar home-set is already resolved. It projects RFC 4791
 //! calendars and calendar object resources onto the shared types.
 //!
 //! Calendar and item ids are the segments the server returned, decoded
@@ -19,7 +19,7 @@ use ical::{
     tree::cst::IcalCst,
 };
 use io_webdav::{
-    client::{WebdavClientStd, WebdavClientStdError},
+    client::{WebdavClient as _, WebdavClientError},
     rfc4791::{
         calendar::{CaldavCalendar, CaldavCalendarPatch},
         item::CaldavItemEntry,
@@ -30,7 +30,7 @@ use log::warn;
 use pimalaya_config::secret::SecretResolver;
 
 use crate::{
-    caldav::client::{connect, item_refusal, refused, rejects_item, row_code},
+    caldav::client::{CaldavHost, connect, item_refusal, refused, rejects_item, row_code},
     config::CaldavConfig,
     error::{ErrorCode, ItemError, calendar_not_found, existing_calendar, recoded},
     shared::{
@@ -43,7 +43,7 @@ use crate::{
 
 /// The shared-API glue over a connected CalDAV client.
 pub struct CaldavBackend {
-    client: WebdavClientStd,
+    client: CaldavHost,
 }
 
 impl CaldavBackend {
@@ -60,7 +60,7 @@ impl CaldavBackend {
 
     /// Lists every calendar collection under the calendar home-set.
     pub fn list_calendars(&mut self) -> Result<Vec<Calendar>> {
-        let calendars = self.client.list_calendars()?;
+        let calendars = self.client.calendar_list()?;
         Ok(calendars.into_iter().map(calendar_from).collect())
     }
 
@@ -86,7 +86,7 @@ impl CaldavBackend {
             ..Default::default()
         };
 
-        if let Err(err) = self.client.create_calendar(&calendar) {
+        if let Err(err) = self.client.calendar_create(&calendar) {
             return Err(self.mkcalendar_refusal(err, &id));
         }
 
@@ -126,7 +126,7 @@ impl CaldavBackend {
                 ..Default::default()
             };
 
-            self.client.update_calendar(&colour).with_context(|| {
+            self.client.calendar_update(&colour).with_context(|| {
                 format!("Write the colour of calendar `{id}`, nothing else written")
             })?;
         }
@@ -139,7 +139,7 @@ impl CaldavBackend {
         };
 
         if rest.display_name.is_some() || rest.description.is_some() {
-            self.client.update_calendar(&rest)?;
+            self.client.calendar_update(&rest)?;
         }
 
         Ok(())
@@ -153,7 +153,7 @@ impl CaldavBackend {
     ///
     /// A 405 alone could also be a server that makes no calendar at all,
     /// which the listing tells apart.
-    fn mkcalendar_refusal(&mut self, err: WebdavClientStdError, id: &str) -> anyhow::Error {
+    fn mkcalendar_refusal(&mut self, err: WebdavClientError, id: &str) -> anyhow::Error {
         let duplicate = match refused(&err) {
             Some((_, body)) if body.contains("resource-must-be-null") => true,
             Some((405 | 412, _)) => matches!(self.listed(id), Ok(Some(_))),
@@ -173,10 +173,10 @@ impl CaldavBackend {
     /// id is decoded where it encodes back to the served segment, so the
     /// listed `My Cal` and the served `My%20Cal` name one calendar, and a
     /// segment kept as served (`a%2Fb`) is never found as `a/b`.
-    fn listed(&mut self, id: &str) -> Result<Option<CaldavCalendar>, WebdavClientStdError> {
-        let listed = self.client.list_calendars()?;
-        let home = self.client.calendar_home_set.as_ref();
-        let home = home.ok_or(WebdavClientStdError::MissingCalendarHomeSet)?;
+    fn listed(&mut self, id: &str) -> Result<Option<CaldavCalendar>, WebdavClientError> {
+        let listed = self.client.calendar_list()?;
+        let home = self.client.context.calendar_home_set.as_ref();
+        let home = home.ok_or(WebdavClientError::MissingCalendarHomeSet)?;
         let path = collection_path(home.path(), id);
 
         Ok(listed
@@ -186,7 +186,7 @@ impl CaldavBackend {
 
     /// Deletes a calendar collection and everything inside it.
     pub fn delete_calendar(&mut self, id: &str) -> Result<()> {
-        self.client.delete_calendar(id)?;
+        self.client.calendar_delete(id)?;
         Ok(())
     }
 
@@ -209,7 +209,7 @@ impl CaldavBackend {
             return self.list_places(calendar_id, &query, take);
         }
 
-        let listed = self.client.list_items(calendar_id, &comp_filter(&query))?;
+        let listed = self.client.item_list(calendar_id, &comp_filter(&query))?;
 
         let items = listed
             .items
@@ -244,7 +244,7 @@ impl CaldavBackend {
         query: &CalendarItemQuery<'_>,
         take: usize,
     ) -> Result<CalendarItemList> {
-        let listed = self.client.enum_items(calendar_id, &comp_filter(query))?;
+        let listed = self.client.item_enum(calendar_id, &comp_filter(query))?;
         let refs = listed.refs.into_iter().skip(query.skip).take(take);
         let places: Vec<String> = refs.map(|reference| reference.id).collect();
 
@@ -262,7 +262,7 @@ impl CaldavBackend {
         }
 
         let ids: Vec<&str> = places.iter().map(String::as_str).collect();
-        let fetched = self.client.multiget_items(calendar_id, &ids)?;
+        let fetched = self.client.item_multiget(calendar_id, &ids)?;
 
         let mut items: Vec<CalendarItem> = fetched
             .items
@@ -302,9 +302,9 @@ impl CaldavBackend {
     pub fn get_item(&mut self, calendar_id: &str, item_id: &str) -> Result<CalendarItem> {
         let body = self
             .client
-            .read_item(calendar_id, item_id)
+            .item_read(calendar_id, item_id)
             .map_err(|err| match err {
-                WebdavClientStdError::Send(WebdavSendError::HttpStatus { status: 400, .. }) => {
+                WebdavClientError::Send(WebdavSendError::HttpStatus { status: 400, .. }) => {
                     recoded(ErrorCode::EventNotFound, err)
                 }
                 err => item_refusal(err),
@@ -330,15 +330,13 @@ impl CaldavBackend {
     pub fn create_item(&mut self, calendar_id: &str, contents: Vec<u8>) -> Result<String> {
         let id = format!("{}.ics", new_resource_name(&contents));
 
-        match self.client.create_item(calendar_id, &id, contents) {
+        match self.client.item_create(calendar_id, &id, contents) {
             Ok(created) => Ok(created.id),
-            Err(
-                err @ WebdavClientStdError::Send(WebdavSendError::HttpStatus {
-                    status: 412, ..
-                }),
-            ) => Err(recoded(ErrorCode::ItemDuplicate, err).context(format!(
-                "Calendar `{calendar_id}` already holds `{id}`; update that item instead"
-            ))),
+            Err(err @ WebdavClientError::Send(WebdavSendError::HttpStatus { status: 412, .. })) => {
+                Err(recoded(ErrorCode::ItemDuplicate, err).context(format!(
+                    "Calendar `{calendar_id}` already holds `{id}`; update that item instead"
+                )))
+            }
             Err(err) => Err(create_error(err)),
         }
     }
@@ -358,7 +356,7 @@ impl CaldavBackend {
         };
 
         self.client
-            .update_item(calendar_id, item_id, contents, Some(if_match))
+            .item_update(calendar_id, item_id, contents, Some(if_match))
             .map_err(update_error)?;
         Ok(())
     }
@@ -376,24 +374,23 @@ impl CaldavBackend {
         let refused =
             match self
                 .client
-                .update_item(calendar_id, item_id, contents.clone(), Some("*"))
+                .item_update(calendar_id, item_id, contents.clone(), Some("*"))
             {
                 Ok(_) => return Ok(()),
                 Err(
-                    err @ WebdavClientStdError::Send(WebdavSendError::HttpStatus {
-                        status: 412,
-                        ..
+                    err @ WebdavClientError::Send(WebdavSendError::HttpStatus {
+                        status: 412, ..
                     }),
                 ) => err,
                 Err(err) => return Err(update_error(err)),
             };
 
-        let etag = match self.client.read_item(calendar_id, item_id) {
+        let etag = match self.client.item_read(calendar_id, item_id) {
             Ok(body) => match body.etag {
                 Some(etag) => etag,
                 None => return Err(update_error(refused)),
             },
-            Err(WebdavClientStdError::Send(WebdavSendError::HttpStatus {
+            Err(WebdavClientError::Send(WebdavSendError::HttpStatus {
                 status: 400 | 404 | 410,
                 ..
             })) => {
@@ -404,7 +401,7 @@ impl CaldavBackend {
         };
 
         self.client
-            .update_item(calendar_id, item_id, contents, Some(&etag))
+            .item_update(calendar_id, item_id, contents, Some(&etag))
             .map_err(update_error)?;
         Ok(())
     }
@@ -417,7 +414,7 @@ impl CaldavBackend {
         if_match: Option<&str>,
     ) -> Result<()> {
         self.client
-            .delete_item(calendar_id, item_id, if_match)
+            .item_delete(calendar_id, item_id, if_match)
             .map_err(item_refusal)?;
         Ok(())
     }
@@ -425,13 +422,13 @@ impl CaldavBackend {
 
 /// The failure of a create: [`invalid_item`]'s hint, else the server's
 /// answer.
-fn create_error(err: WebdavClientStdError) -> anyhow::Error {
+fn create_error(err: WebdavClientError) -> anyhow::Error {
     invalid_item(err).unwrap_or_else(Into::into)
 }
 
 /// The failure of an update: [`invalid_item`]'s hint, else
 /// [`item_refusal`]'s.
-fn update_error(err: WebdavClientStdError) -> anyhow::Error {
+fn update_error(err: WebdavClientError) -> anyhow::Error {
     invalid_item(err).unwrap_or_else(item_refusal)
 }
 
@@ -441,8 +438,8 @@ fn update_error(err: WebdavClientStdError) -> anyhow::Error {
 ///
 /// The server's answer stays the cause, its typed error kept for the
 /// readers of [`crate::error::code`].
-fn invalid_item(err: WebdavClientStdError) -> Result<anyhow::Error, WebdavClientStdError> {
-    let WebdavClientStdError::Send(WebdavSendError::HttpStatus { status, body }) = &err else {
+fn invalid_item(err: WebdavClientError) -> Result<anyhow::Error, WebdavClientError> {
+    let WebdavClientError::Send(WebdavSendError::HttpStatus { status, body }) = &err else {
         return Err(err);
     };
 
@@ -600,59 +597,16 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::VecDeque,
-        io::{ErrorKind, Read, Result as IoResult, Write},
-        sync::{Arc, Mutex},
-    };
-
     use ical::component::IcalComponentKind;
-    use io_webdav::{client::WebdavStream, rfc4918::WebdavAuth};
     use pimalaya_cli::error::{code_of, with_code};
     use url::Url;
 
     use super::*;
     use crate::{
         error::{ErrorCode, code},
+        http_script::{self, Requests, Script},
         shared::item::CalendarTimeRange,
     };
-
-    /// A stream answering its reads with the canned responses, in order,
-    /// then reading the end of the stream, or a reset when `reset` is set.
-    struct Scripted {
-        responses: VecDeque<Vec<u8>>,
-        written: Arc<Mutex<Vec<u8>>>,
-        reset: bool,
-    }
-
-    impl Read for Scripted {
-        fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
-            let Some(response) = self.responses.front_mut() else {
-                return match self.reset {
-                    true => Err(ErrorKind::ConnectionReset.into()),
-                    false => Ok(0),
-                };
-            };
-            let len = response.len().min(buf.len());
-            buf[..len].copy_from_slice(&response[..len]);
-            response.drain(..len);
-            if response.is_empty() {
-                self.responses.pop_front();
-            }
-            Ok(len)
-        }
-    }
-
-    impl Write for Scripted {
-        fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
-            self.written.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> IoResult<()> {
-            Ok(())
-        }
-    }
 
     /// A backend whose server answers `status` with `body`, its home set
     /// already discovered.
@@ -661,38 +615,26 @@ mod tests {
     }
 
     /// A backend whose server answers each `(status, body)` in turn, and
-    /// what it writes to that server.
-    fn scripted(answers: &[(u16, &str)]) -> (CaldavBackend, Arc<Mutex<Vec<u8>>>) {
-        let (stream, written) = stream(answers, false);
-        (backend(stream), written)
+    /// the requests it writes to that server.
+    fn scripted(answers: &[(u16, &str)]) -> (CaldavBackend, Requests) {
+        let (script, written) = script(answers);
+        (backend(script), written)
     }
 
-    /// A stream answering each `(status, body)` in turn, then closed as
-    /// [`Scripted`] says, and what it is written.
-    fn stream(answers: &[(u16, &str)], reset: bool) -> (Scripted, Arc<Mutex<Vec<u8>>>) {
-        let response = |(status, body): &(u16, &str)| {
-            let len = body.len();
-            format!(
-                "HTTP/1.1 {status} Answer\r\nContent-Type: application/xml\r\n\
-                 Content-Length: {len}\r\n\r\n{body}"
-            )
-            .into_bytes()
-        };
-        let written = Arc::new(Mutex::new(Vec::new()));
-        let stream = Scripted {
-            responses: answers.iter().map(response).collect(),
-            written: written.clone(),
-            reset,
-        };
+    /// A network answering each `(status, body)` in turn, then the end of
+    /// the stream, and the requests written to it.
+    fn script(answers: &[(u16, &str)]) -> (Script, Requests) {
+        let response =
+            |(status, body): &(u16, &str)| http_script::response(*status, "application/xml", body);
 
-        (stream, written)
+        Script::new(answers.iter().map(response).collect::<Vec<_>>())
     }
 
-    /// A backend over `stream`, its home set already discovered.
-    fn backend(stream: Scripted) -> CaldavBackend {
-        let home = Url::parse("https://dav.example.org/calendars/me/").unwrap();
-        let mut client = WebdavClientStd::new(stream, WebdavAuth::None, home.clone());
-        client.calendar_home_set = Some(home);
+    /// A backend over `script`, its home set already discovered.
+    fn backend(script: Script) -> CaldavBackend {
+        let base = Url::parse("https://dav.example.org/").unwrap();
+        let home = base.join("/calendars/me/").unwrap();
+        let client = CaldavHost::from_parts(script, base, Some(home));
 
         CaldavBackend { client }
     }
@@ -750,8 +692,8 @@ mod tests {
     }
 
     /// The requests a scripted server received, as text.
-    fn requests(written: &Arc<Mutex<Vec<u8>>>) -> String {
-        String::from_utf8_lossy(&written.lock().unwrap()).into_owned()
+    fn requests(written: &Requests) -> String {
+        String::from_utf8_lossy(&written.lock().unwrap().concat()).into_owned()
     }
 
     /// A cleared description is removed (`DAV:remove`), never left out of
@@ -899,31 +841,55 @@ mod tests {
         }
     }
 
-    /// A clear goes through io-webdav's client, which sends it again on a
-    /// fresh connection when the server closed the one the listing used.
+    /// A clear lost with the connection the listing kept fails with its
+    /// network error, uncoded, written once: io-http's layer never sends a
+    /// write again, since its first attempt may have landed.
     #[test]
-    fn a_clear_is_sent_again_on_a_fresh_connection() {
+    fn a_clear_lost_with_its_connection_is_not_sent_again() {
         let listing = calendars(None);
-        let (closing, _) = stream(&[(207, &listing)], true);
-        let mut backend = backend(closing);
-
-        let answer = patched(&[("c:calendar-description", 200)]);
-        let (fresh, written) = stream(&[(207, &answer)], false);
-        let mut fresh = Some(fresh);
-        backend.client.set_reconnect(Box::new(move || {
-            let fresh = fresh.take().ok_or(ErrorKind::NotConnected)?;
-            Ok(Box::new(fresh) as Box<dyn WebdavStream>)
-        }));
+        let (script, written) = script(&[(207, &listing)]);
+        let endpoints = script.endpoints();
+        let mut backend = backend(script);
 
         let patch = CalendarDiff {
             description: Some(None),
             ..Default::default()
         };
-        backend.update_calendar("cal", patch).unwrap();
+        let err = backend.update_calendar("cal", patch).unwrap_err();
+        assert_eq!(code(&err), None, "{err:#}");
 
-        let requests = requests(&written);
-        assert!(requests.starts_with("PROPPATCH "), "{requests}");
-        assert!(requests.contains("<D:remove>"), "{requests}");
+        let written = written.lock().unwrap();
+        assert_eq!(methods(&written), ["PROPFIND", "PROPPATCH"]);
+        assert!(String::from_utf8_lossy(&written[1]).contains("<D:remove>"));
+        assert_eq!(endpoints.lock().unwrap().len(), 1);
+    }
+
+    /// A listing lost with its kept connection is sent again once, on a
+    /// fresh one, which answers it.
+    #[test]
+    fn a_listing_lost_with_its_connection_is_sent_again() {
+        let listing = || http_script::response(207, "application/xml", &calendars(None));
+        let (script, written) = Script::new([listing(), Vec::new(), listing()]);
+        let endpoints = script.endpoints();
+        let mut backend = backend(script);
+
+        backend.list_calendars().unwrap();
+        assert_eq!(backend.list_calendars().unwrap().len(), 1);
+
+        let written = written.lock().unwrap();
+        assert_eq!(methods(&written), ["PROPFIND", "PROPFIND", "PROPFIND"]);
+        assert_eq!(written[1], written[2]);
+        assert_eq!(endpoints.lock().unwrap().len(), 2);
+    }
+
+    /// The method of each request written.
+    fn methods(written: &[Vec<u8>]) -> Vec<String> {
+        let method = |request: &Vec<u8>| {
+            let request = String::from_utf8_lossy(request);
+            request.split(' ').next().unwrap_or_default().to_owned()
+        };
+
+        written.iter().map(method).collect()
     }
 
     /// A listed calendar id is decoded, and a calendar is found by its listed
@@ -1136,7 +1102,7 @@ mod tests {
 
             assert_eq!(code(&err), Some(ErrorCode::EventNotFound), "{err:#}");
             assert!(format!("{err:#}").contains("HTTP 412"), "{err:#}");
-            let written = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+            let written = requests(&written);
             assert!(written.contains("If-Match: *\r\n"), "{written}");
             assert_eq!(written.matches("PUT ").count(), 1, "{written}");
         }
@@ -1148,17 +1114,17 @@ mod tests {
     fn an_update_refused_on_any_version_is_sent_again_on_the_read_one() {
         let read = "HTTP/1.1 200 OK\r\nContent-Type: text/calendar\r\n\
                     ETag: \"e2\"\r\nContent-Length: 0\r\n\r\n";
-        let (mut stream, written) = stream(&[(412, "")], false);
-        stream.responses.push_back(read.as_bytes().to_vec());
-        stream
-            .responses
-            .push_back(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".to_vec());
+        let (script, written) = Script::new([
+            http_script::response(412, "application/xml", ""),
+            read.as_bytes().to_vec(),
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        ]);
 
-        backend(stream)
+        backend(script)
             .update_item("cal", "e1.ics", EVENT.to_vec(), None)
             .unwrap();
 
-        let written = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+        let written = requests(&written);
         assert!(written.contains("If-Match: *\r\n"), "{written}");
         assert!(written.contains("If-Match: \"e2\"\r\n"), "{written}");
         assert_eq!(written.matches("PUT ").count(), 2, "{written}");

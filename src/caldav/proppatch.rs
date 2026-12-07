@@ -5,7 +5,7 @@
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use io_webdav::rfc4791::calendar::CaldavCalendarPatch;
+use io_webdav::{client::WebdavClient as _, rfc4791::calendar::CaldavCalendarPatch};
 use pimalaya_cli::printer::Printer;
 
 use crate::{caldav::client::CaldavClient, shared::receipt::IdReceipt};
@@ -58,7 +58,7 @@ impl CaldavProppatchCommand {
             tz: self.tz.map(Some),
         };
 
-        client.update_calendar(&patch)?;
+        client.calendar_update(&patch)?;
 
         printer.out(IdReceipt {
             id: self.id,

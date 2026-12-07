@@ -4,6 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
+use io_vdir::client::VdirClient as _;
 use pimalaya_cli::printer::Printer;
 
 use crate::{
@@ -28,11 +29,11 @@ pub struct VdirItemCopyCommand {
 }
 
 impl VdirItemCopyCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: VdirClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, mut client: VdirClient) -> Result<()> {
         let source = client.collection_path(&self.source)?;
         let target = client.collection_path(&self.target)?;
-        check_item_absent(&client, &target, &self.target, &self.id, "copy")?;
-        client.copy_item(source, target, &self.id)?;
+        check_item_absent(&mut client, &target, &self.target, &self.id, "copy")?;
+        client.item_copy(&source, &target, &self.id)?;
 
         printer.out(IdReceipt {
             id: self.id,

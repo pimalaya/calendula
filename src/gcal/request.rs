@@ -5,7 +5,10 @@
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use io_gcal::v3::send::{GCAL_API_BASE, GcalSend, GcalSendOutput};
+use io_gcal::v3::{
+    client::GcalClient as _,
+    send::{GCAL_API_BASE, gcal_request, gcal_request_json},
+};
 use pimalaya_cli::printer::Printer;
 use serde_json::Value;
 use url::Url;
@@ -36,21 +39,20 @@ pub struct GcalRequestCommand {
 impl GcalRequestCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: GcalClient) -> Result<()> {
         let url = resolve_url(&self.path)?;
-        let auth = client.auth.clone();
+        let auth = client.http_auth().clone();
+        let method = self.method.to_ascii_uppercase();
 
-        let send: GcalSend<Value> = match self.method.to_ascii_uppercase().as_str() {
-            "GET" => GcalSend::get(&auth, url),
-            "DELETE" => GcalSend::delete(&auth, url),
-            "POST" => GcalSend::post_json(&auth, url, &parse_body(self.body.as_deref())?)?,
-            "PUT" => GcalSend::put_json(&auth, url, &parse_body(self.body.as_deref())?)?,
-            "PATCH" => GcalSend::patch_json(&auth, url, &parse_body(self.body.as_deref())?)?,
+        let request = match method.as_str() {
+            "GET" | "DELETE" => gcal_request(&auth, &method, url)?,
+            "POST" | "PUT" | "PATCH" => {
+                let body = parse_body(self.body.as_deref())?;
+                gcal_request_json(&auth, &method, url, &body, None)?
+            }
             other => bail!("Unsupported method `{other}` (use get/post/put/patch/delete)"),
         };
-        let out: GcalSendOutput<Value> = client.run(send)?;
+        let response: Value = client.raw(request)?;
 
-        printer.out(RawJsonOutput {
-            response: out.response,
-        })
+        printer.out(RawJsonOutput { response })
     }
 }
 
@@ -67,7 +69,6 @@ fn resolve_url(path: &str) -> Result<Url> {
 
 #[cfg(test)]
 mod tests {
-    use io_gcal::v3::client::GcalClientStd;
     use pimalaya_cli::{
         error::{CommonCode, code_of},
         printer::CapturePrinter,
@@ -77,7 +78,8 @@ mod tests {
     use super::*;
     use crate::{
         account::context::Account,
-        script::{self, Script},
+        gcal::client::GcalHost,
+        http_script::{self, Script},
     };
 
     /// A path is joined onto the Calendar base, the body sent as given,
@@ -85,13 +87,13 @@ mod tests {
     #[test]
     fn a_request_prints_the_raw_answer() {
         let answer = json!({"kind": "calendar#calendar", "id": "c1", "summary": "Work"});
-        let (script, requests) = Script::new([script::response(
+        let (script, requests) = Script::new([http_script::response(
             200,
             "application/json",
             &answer.to_string(),
         )]);
         let client = GcalClient::new(
-            GcalClientStd::new(script, "made-up"),
+            GcalHost::scripted_token(script, "made-up"),
             "perso".into(),
             Account::default(),
         );
@@ -116,7 +118,7 @@ mod tests {
     fn an_unknown_method_is_refused() {
         let (script, _) = Script::new([]);
         let client = GcalClient::new(
-            GcalClientStd::new(script, "made-up"),
+            GcalHost::scripted_token(script, "made-up"),
             "perso".into(),
             Account::default(),
         );
@@ -137,7 +139,7 @@ mod tests {
     fn a_url_off_the_api_origin_sends_nothing() {
         let (script, requests) = Script::new([]);
         let client = GcalClient::new(
-            GcalClientStd::new(script, "made-up"),
+            GcalHost::scripted_token(script, "made-up"),
             "perso".into(),
             Account::default(),
         );

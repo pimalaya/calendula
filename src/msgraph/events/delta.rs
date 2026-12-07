@@ -8,7 +8,7 @@ use core::fmt;
 use anyhow::{Result, bail};
 use chrono::NaiveDate;
 use clap::Parser;
-use io_msgraph::v1::rest::users::events::delta::MsgraphEventDelta;
+use io_msgraph::v1::{client::MsgraphClient as _, rest::users::events::delta::MsgraphEventDelta};
 use pimalaya_cli::{
     clap::args::PageTokenArg,
     fields::Fields,
@@ -81,7 +81,7 @@ impl MsgraphEventDeltaCommand {
         let link = self.page_token.token.as_ref().or(self.delta_link.as_ref());
 
         let page = match (link, self.from, self.to) {
-            (Some(link), _, _) => client.events_delta_from_link(link)?,
+            (Some(link), _, _) => client.event_delta_from_link(link)?,
             (None, Some(from), Some(to)) => {
                 if to < from {
                     bail!("Invalid time range: `--to` {to} is before `--from` {from}");
@@ -92,7 +92,7 @@ impl MsgraphEventDeltaCommand {
                 let end = format!("{}T00:00:00Z", end.format("%Y-%m-%d"));
 
                 client
-                    .events_delta(self.calendar.as_deref(), &start, &end)
+                    .event_delta(self.calendar.as_deref(), &start, &end)
                     .map_err(calendar_refusal)?
             }
             _ => bail!("Give `--from` and `--to`, a `--delta-link` or a `--page-token`"),

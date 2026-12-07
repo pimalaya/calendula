@@ -5,6 +5,7 @@
 
 use anyhow::Result;
 use clap::Parser;
+use io_vdir::client::VdirClient as _;
 use pimalaya_cli::printer::Printer;
 
 use crate::{
@@ -31,11 +32,11 @@ pub struct VdirCollectionRenameCommand {
 }
 
 impl VdirCollectionRenameCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: VdirClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, mut client: VdirClient) -> Result<()> {
         let path = client.collection_path(&self.id)?;
         check_rename_target_absent(client.root(), &self.id, &self.new_id)?;
         let new_id = self.new_id.clone();
-        client.rename_collection(path, self.new_id)?;
+        client.collection_rename(&path, &self.new_id)?;
 
         printer.out(IdReceipt {
             id: new_id,

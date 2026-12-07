@@ -524,9 +524,9 @@ pub struct JmapConfig {
     /// ALPN identifiers offered during the TLS handshake, `["http/1.1"]`
     /// by default since JMAP rides on HTTP/1.1.
     ///
-    /// An empty list skips ALPN negotiation. Only rustls reads it,
-    /// `native-tls` ignores ALPN.
-    #[serde(default = "io_jmap::client::JmapClientStd::default_alpn")]
+    /// An empty list skips ALPN negotiation. It is offered under rustls and
+    /// native-tls alike.
+    #[serde(default = "default_jmap_alpn")]
     pub alpn: Vec<String>,
     /// Proxy the connection goes through, falling back to the account one
     /// and then to the `all_proxy`/`https_proxy` environment variables.
@@ -534,6 +534,13 @@ pub struct JmapConfig {
     pub proxy: Option<ProxyConfig>,
     /// Authentication configuration.
     pub auth: JmapAuthConfig,
+}
+
+/// ALPN identifiers JMAP offers when `jmap.alpn` is unset, pinning the
+/// HTTP/1.1 io-http speaks.
+#[cfg(feature = "jmap")]
+pub fn default_jmap_alpn() -> Vec<String> {
+    vec![String::from("http/1.1")]
 }
 
 /// JMAP authentication configuration.
@@ -590,8 +597,8 @@ pub struct GcalConfig {
     /// ALPN identifiers offered during the TLS handshake.
     ///
     /// Unset offers [`default_gcal_alpn`], an empty list skips ALPN
-    /// negotiation and a non-empty one replaces the default. Only
-    /// rustls reads it, native-tls ignoring ALPN altogether.
+    /// negotiation and a non-empty one replaces the default, under
+    /// rustls and native-tls alike.
     pub alpn: Option<Vec<String>>,
     /// Proxy the Google Calendar connection goes through, overriding the
     /// account's `proxy`, and then the `all_proxy` and `https_proxy`

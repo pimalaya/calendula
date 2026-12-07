@@ -221,8 +221,8 @@ fn check_pimdir(config: crate::config::PimdirConfig) -> Result<()> {
 /// Connecting and resolving the calendar home-set exercises DNS,
 /// TLS, authentication and the discovery chain in one go. A pinned `home`
 /// skips discovery, so a PROPFIND Depth 0 on it exercises the credential,
-/// through the client, sent again on a fresh connection when the server
-/// closed the one it was sent on.
+/// through the client. It is the check's first request: lost with the
+/// connection it opened, it fails, never sent again.
 /// A 401 to a block with no `auth` says the block configures none.
 #[cfg(feature = "caldav")]
 fn check_caldav(config: crate::config::CaldavConfig, resolver: &mut SecretResolver) -> Result<()> {
@@ -234,10 +234,15 @@ fn check_caldav(config: crate::config::CaldavConfig, resolver: &mut SecretResolv
 /// then a PROPFIND Depth 0 on a pinned `home`.
 #[cfg(feature = "caldav")]
 fn check_caldav_client(
-    mut client: io_webdav::client::WebdavClientStd,
+    mut client: crate::caldav::client::CaldavHost,
     config: &crate::config::CaldavConfig,
 ) -> Result<()> {
-    use io_webdav::rfc4918::{RESOURCETYPE, WebdavMultistatus, propfind::WebdavPropfind};
+    use io_free::io::Io;
+    use io_http::coroutine::Http;
+    use io_webdav::{
+        client::WebdavClient as _,
+        rfc4918::{RESOURCETYPE, WebdavMultistatus, propfind::webdav_propfind},
+    };
 
     use crate::caldav::client::{discover, unauthenticated};
 
@@ -248,10 +253,14 @@ fn check_caldav_client(
             return Ok(());
         };
 
-        let propfind = WebdavPropfind::<WebdavMultistatus>::new(
-            &client.base_url,
-            client.auth(),
-            &client.user_agent,
+        let base_url = client.context.base_url.clone();
+        let user_agent = client.context.user_agent.clone();
+        let http_auth = client.context.http_auth.clone();
+        let propfind = webdav_propfind::<WebdavMultistatus, _>(
+            Io::<Http>::new(),
+            &base_url,
+            http_auth.as_ref(),
+            &user_agent,
             home.path(),
             0,
             &[RESOURCETYPE],
@@ -506,16 +515,19 @@ mod msgraph_tests {
 
 #[cfg(all(test, feature = "caldav"))]
 mod caldav_tests {
-    use std::io::ErrorKind;
-
-    use io_webdav::client::{WebdavClientStd, WebdavStream};
+    use io_free::io::Io;
+    use io_http::coroutine::Http;
+    use io_webdav::{
+        client::{WebdavClient as _, WebdavContext},
+        rfc4918::{RESOURCETYPE, WebdavMultistatus, propfind::webdav_propfind},
+    };
     use pimalaya_config::secret::SecretResolver;
 
     use crate::{
         account::check::{BackendCheck, caldav_tls, check_caldav_client, checked},
-        caldav::client::{build_auth, parse_server},
+        caldav::client::{CaldavHost, build_auth, parse_server},
         config::CaldavConfig,
-        script::{self, Requests, Script},
+        http_script::{self, Requests, Script},
     };
 
     /// The origin of the scripted server.
@@ -540,7 +552,7 @@ mod caldav_tests {
 
     /// A response of `status` carrying `body`.
     fn answer(status: u16, body: &str) -> Vec<u8> {
-        script::response(status, "application/xml", body)
+        http_script::response(status, "application/xml", body)
     }
 
     /// The block of `route` presenting a made-up password.
@@ -559,15 +571,15 @@ mod caldav_tests {
 
     /// The client the check opens on the route `config` names, over
     /// `script` rather than a connection.
-    fn client(config: &CaldavConfig, script: Script) -> WebdavClientStd {
-        let auth = build_auth(&config.auth, &mut SecretResolver::new()).unwrap();
+    fn client(config: &CaldavConfig, script: Script) -> CaldavHost {
+        let http_auth = build_auth(&config.auth, &mut SecretResolver::new()).unwrap();
         let base = match (&config.home, &config.server) {
             (Some(home), _) => home.clone(),
             (None, Some(server)) => parse_server(server).unwrap(),
             (None, None) => panic!("the block names no route"),
         };
 
-        WebdavClientStd::new(script, auth, base)
+        CaldavHost::scripted(script, WebdavContext::new(base, http_auth))
     }
 
     /// The row of a check of `config`, its server answering `responses`
@@ -686,32 +698,59 @@ mod caldav_tests {
         );
     }
 
-    /// A server closing the connection the check opened before answering
-    /// gets the PROPFIND again on a fresh one, the check running it as
-    /// every io-webdav request runs, and the check passes.
+    /// A server closing the connection the check reuses, before answering
+    /// its PROPFIND, gets the PROPFIND again on a fresh one, the check
+    /// running it as every io-webdav request runs, and the check passes.
+    ///
+    /// The connection is the one an earlier PROPFIND of the host kept: a
+    /// request lost with a reused connection is sent again when its method
+    /// is safe, as io-http's layer decides.
     #[test]
     fn a_home_propfind_is_sent_again_on_a_fresh_connection() {
         let config = credentialed(&home());
-        let (closed, first) = Script::new(Vec::new());
-        let (fresh, second) = Script::new(vec![answer(207, HOME)]);
+        let (script, requests) =
+            Script::new(vec![answer(207, HOME), Vec::new(), answer(207, HOME)]);
+        let endpoints = script.endpoints();
+        let mut client = client(&config, script);
 
-        let mut client = client(&config, closed);
-        let mut fresh = Some(fresh);
-        client.set_reconnect(Box::new(move || {
-            let stream = fresh.take().ok_or(ErrorKind::NotConnected)?;
-            Ok(Box::new(stream) as Box<dyn WebdavStream>)
-        }));
+        let base_url = client.context.base_url.clone();
+        let earlier = webdav_propfind::<WebdavMultistatus, _>(
+            Io::<Http>::new(),
+            &base_url,
+            None,
+            "calendula",
+            "/calendars/alice/",
+            0,
+            &[RESOURCETYPE],
+        );
+        client.run(earlier).unwrap();
 
         let home = checked("caldav", check_caldav_client(client, &config));
         assert!(home.ok, "{home:?}");
 
-        for requests in [first, second] {
-            let heads = heads(&requests);
-            assert_eq!(heads.len(), 1, "{heads:?}");
-            assert!(
-                heads[0].starts_with("PROPFIND /calendars/alice/ "),
-                "{heads:?}"
-            );
+        let heads = heads(&requests);
+        assert_eq!(heads.len(), 3, "{heads:?}");
+        for head in &heads {
+            assert!(head.starts_with("PROPFIND /calendars/alice/ "), "{heads:?}");
         }
+        assert_eq!(endpoints.lock().unwrap().len(), 2);
+    }
+
+    /// A server closing the check's only connection before answering its
+    /// PROPFIND fails the row uncoded, the PROPFIND written once: no
+    /// earlier request kept that connection, so the layer does not send it
+    /// again.
+    #[test]
+    fn a_home_closing_the_only_connection_fails_the_row_unresent() {
+        let (home, requests) = check(&credentialed(&home()), vec![Vec::new()]);
+        assert!(!home.ok, "{home:?}");
+        assert_eq!(home.code, None, "{home:?}");
+
+        let heads = heads(&requests);
+        assert_eq!(heads.len(), 1, "{heads:?}");
+        assert!(
+            heads[0].starts_with("PROPFIND /calendars/alice/ "),
+            "{heads:?}"
+        );
     }
 }

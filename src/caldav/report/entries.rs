@@ -123,7 +123,6 @@ fn summary(data: &[u8]) -> Option<String> {
 mod tests {
     use anyhow::{Result, anyhow};
     use clap::Parser;
-    use io_webdav::{client::WebdavClientStd, rfc4918::WebdavAuth};
     use pimalaya_cli::{error::partial_outcome_of, printer::CapturePrinter};
     use serde_json::{Value, json};
     use url::Url;
@@ -131,11 +130,11 @@ mod tests {
     use super::{CaldavItemEntriesOutput, EntryRow, summary};
     use crate::{
         caldav::{
-            client::CaldavClient,
+            client::{CaldavClient, CaldavHost},
             report::{multiget::CaldavReportMultigetCommand, query::CaldavReportQueryCommand},
         },
         error::ItemError,
-        script::{self, Script},
+        http_script::{self, Script},
         shared::item::ItemContents,
     };
 
@@ -150,11 +149,10 @@ mod tests {
     /// A client over a CalDAV server answering `body` with a 207, its home
     /// set already discovered.
     fn answering(body: &str) -> CaldavClient {
-        let (script, _) = Script::new([script::response(207, "application/xml", body)]);
+        let (script, _) = Script::new([http_script::response(207, "application/xml", body)]);
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/dav/").unwrap();
-        let inner =
-            WebdavClientStd::from_parts(script, WebdavAuth::None, base, None, Some(home), None);
+        let inner = CaldavHost::from_parts(script, base, Some(home));
         CaldavClient::new(inner)
     }
 

@@ -93,13 +93,13 @@ mod credentialed {
     use std::{collections::BTreeSet, sync::OnceLock, time::Duration};
 
     use io_oauth::{
-        client::Oauth20ClientStd,
+        client::{Oauth20Client, Oauth20ClientStd},
         rfc7523::{
             assertion::{Oauth20JwtBearerClaims, Oauth20JwtBearerKey},
             auth_grant::Oauth20JwtBearerGrantRequestParams,
         },
     };
-    use pimalaya_stream::tls::Tls;
+    use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
     use secrecy::ExposeSecret;
     use serde_json::Value;
     use tempfile::TempDir;
@@ -163,9 +163,12 @@ mod credentialed {
         let signer = Oauth20JwtBearerKey::from_pkcs8_pem(pem)
             .unwrap_or_else(|_| panic!("{KEY_VAR} holds no PKCS#8 key"));
 
-        let tls = Tls::default();
-        let client = Oauth20ClientStd::connect(endpoint.parse().unwrap(), &tls, email);
-        let mut client = client.unwrap_or_else(|err| panic!("cannot reach {endpoint}: {err}"));
+        let mut host = NetHost::new(Tls::default(), Proxy::default());
+        let timeout = Some(Duration::from_secs(60));
+        host.set_connect_timeout(timeout);
+        host.set_read_timeout(timeout);
+        host.set_write_timeout(timeout);
+        let mut client = Oauth20ClientStd::new(host, endpoint.parse().unwrap(), email);
 
         let subject = subject();
         let claims = Oauth20JwtBearerClaims {
@@ -176,7 +179,7 @@ mod credentialed {
         };
         let validity = Duration::from_secs(600);
         let assertion = client
-            .sign_jwt_bearer_assertion(&signer, claims, None, validity)
+            .jwt_bearer_assertion_sign(&signer, claims, None, validity)
             .unwrap_or_else(|_| panic!("cannot sign the assertion"));
 
         let params = Oauth20JwtBearerGrantRequestParams {
@@ -184,7 +187,7 @@ mod credentialed {
             scope: BTreeSet::new(),
         };
 
-        match client.request_jwt_bearer_grant(params) {
+        match client.jwt_bearer_grant_request(params) {
             Ok(Ok(success)) => success.access_token.expose_secret().to_owned(),
             Ok(Err(err)) => panic!(
                 "token refused: {:?}: {:?}",

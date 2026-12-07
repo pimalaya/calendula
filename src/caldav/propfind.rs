@@ -8,7 +8,10 @@ use std::fmt;
 
 use anyhow::Result;
 use clap::Parser;
-use io_webdav::rfc4791::{calendar::CaldavCalendar, item::CaldavItemRef};
+use io_webdav::{
+    client::WebdavClient as _,
+    rfc4791::{calendar::CaldavCalendar, item::CaldavItemRef},
+};
 use pimalaya_cli::{
     columns::Columns,
     fields::Fields,
@@ -46,7 +49,7 @@ impl CaldavPropfindCommand {
         match self.calendar_id {
             None => {
                 let rows = client
-                    .list_calendars()?
+                    .calendar_list()?
                     .into_iter()
                     .map(CalendarRow::from)
                     .collect();
@@ -56,7 +59,7 @@ impl CaldavPropfindCommand {
                 ))
             }
             Some(id) => {
-                let enumerated = client.enum_items(&id, "")?;
+                let enumerated = client.item_enum(&id, "")?;
 
                 printer.out(CaldavPropfindOutput::Items(CaldavPropfindItemsOutput {
                     rows: enumerated.refs.into_iter().map(ItemRefRow::from).collect(),
@@ -238,15 +241,14 @@ impl fmt::Display for CaldavPropfindItemsOutput {
 
 #[cfg(test)]
 mod tests {
-    use io_webdav::{client::WebdavClientStd, rfc4918::WebdavAuth};
     use pimalaya_cli::printer::CapturePrinter;
     use serde_json::{Value, json};
     use url::Url;
 
     use super::CaldavPropfindCommand;
     use crate::{
-        caldav::client::CaldavClient,
-        script::{self, Requests, Script},
+        caldav::client::{CaldavClient, CaldavHost},
+        http_script::{self, Requests, Script},
     };
 
     /// A home holding the calendar `cal`, its CalDAV properties set.
@@ -281,11 +283,10 @@ mod tests {
 
     /// A client whose home set is `/dav/`, over a server answering `body`.
     fn client(body: &str) -> (CaldavClient, Requests) {
-        let (script, requests) = Script::new([script::response(207, "application/xml", body)]);
+        let (script, requests) = Script::new([http_script::response(207, "application/xml", body)]);
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/dav/").unwrap();
-        let inner =
-            WebdavClientStd::from_parts(script, WebdavAuth::None, base, None, Some(home), None);
+        let inner = CaldavHost::from_parts(script, base, Some(home));
         (CaldavClient::new(inner), requests)
     }
 
