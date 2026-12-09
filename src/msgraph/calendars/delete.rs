@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_msgraph::v1::client::MsgraphClient as _;
+use io_msgraph::v1::client::MsgraphRun;
 use pimalaya_cli::printer::Printer;
 
 use crate::{
@@ -25,7 +25,8 @@ pub struct MsgraphCalendarDeleteCommand {
 impl MsgraphCalendarDeleteCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: MsgraphClient) -> Result<()> {
         client
-            .calendar_delete(&self.calendar_id)
+            .app
+            .msgraph_calendar_delete(&mut client.session, &self.calendar_id)
             .map_err(calendar_refusal)?;
 
         printer.out(IdReceipt {

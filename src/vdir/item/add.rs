@@ -8,7 +8,7 @@ use core::fmt;
 use anyhow::Result;
 use clap::Parser;
 use io_vdir::{
-    client::VdirClient as _,
+    client::VdirRun,
     item::store::{VdirItemStoreMode, VdirItemStoreOutput},
 };
 use pimalaya_cli::printer::Printer;
@@ -48,8 +48,9 @@ impl VdirItemAddCommand {
         };
 
         let mode = VdirItemStoreMode::Replace;
-        let VdirItemStoreOutput { id, .. } =
-            client.item_store(&path, None, kind, contents, mode)?;
+        let VdirItemStoreOutput { id, .. } = client
+            .app
+            .vdir_item_store(&path, None, kind, contents, mode)?;
 
         printer.out(VdirItemAddOutput { id })
     }

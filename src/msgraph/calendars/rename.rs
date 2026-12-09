@@ -5,7 +5,7 @@
 use anyhow::Result;
 use clap::Parser;
 use io_msgraph::v1::{
-    client::MsgraphClient as _, field::MsgraphField, rest::users::calendars::MsgraphCalendar,
+    client::MsgraphRun, field::MsgraphField, rest::users::calendars::MsgraphCalendar,
 };
 use pimalaya_cli::printer::Printer;
 
@@ -34,7 +34,8 @@ impl MsgraphCalendarRenameCommand {
             ..Default::default()
         };
         let updated = client
-            .calendar_update(&self.calendar_id, &calendar)
+            .app
+            .msgraph_calendar_update(&mut client.session, &self.calendar_id, &calendar)
             .map_err(calendar_refusal)?
             .response;
 

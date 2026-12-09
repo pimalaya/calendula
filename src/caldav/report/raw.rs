@@ -11,10 +11,9 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
-use io_free::io::Io;
-use io_http::coroutine::Http;
+use io_free::run::Run;
 use io_webdav::{
-    client::WebdavClient as _,
+    client::error::WebdavClientError,
     rfc4791::calendar::CALENDAR_DATA,
     rfc4918::{
         GETETAG, WebdavMultistatus, WebdavResponseEntry, collection_path, report::webdav_report,
@@ -63,26 +62,23 @@ impl CaldavReportRawCommand {
         let body = read_xml(&self.xml)?;
 
         let home = client
-            .context
+            .session
             .calendar_home_set
             .clone()
             .ok_or_else(|| anyhow!("Calendar home-set is not resolved"))?;
         let path = collection_path(home.path(), &self.calendar_id);
-        let base_url = client.context.base_url.clone();
-        let user_agent = client.context.user_agent.clone();
-        let http_auth = client.context.http_auth.clone();
+        let depth = self.depth;
 
-        let io = Io::<Http>::new();
-        let report = webdav_report::<WebdavMultistatus, _>(
-            io,
-            &base_url,
-            http_auth.as_ref(),
-            &user_agent,
-            &path,
-            self.depth,
-            body,
-        );
-        let multistatus = client.run(report)?;
+        let CaldavClient { app, session } = &mut client;
+        let multistatus = app.run(|io| {
+            session.run(io, async |http, base_url, http_auth, user_agent| {
+                webdav_report::<WebdavMultistatus, _>(
+                    http, base_url, http_auth, user_agent, &path, depth, body,
+                )
+                .await
+            })
+        });
+        let multistatus = multistatus.map_err(WebdavClientError::from)?;
 
         printer.out(CaldavReportRawOutput {
             sync_token: multistatus.sync_token,
@@ -196,7 +192,7 @@ impl fmt::Display for CaldavReportRawOutput {
 
 #[cfg(test)]
 mod tests {
-    use io_webdav::client::WebdavClient as _;
+    use io_webdav::client::WebdavRun;
     use pimalaya_cli::{
         error::{code_of, with_code},
         printer::CapturePrinter,
@@ -205,7 +201,7 @@ mod tests {
 
     use super::CaldavReportRawCommand;
     use crate::{
-        caldav::client::{CaldavClient, CaldavHost},
+        caldav::client::CaldavClient,
         error::{ErrorCode, code},
         http_script::{self, Requests, Script},
     };
@@ -256,8 +252,7 @@ END:VCALENDAR&#13;
     fn over(script: Script) -> CaldavClient {
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/dav/").unwrap();
-        let inner = CaldavHost::from_parts(script, base, Some(home));
-        CaldavClient::new(inner)
+        CaldavClient::from_parts(script, base, Some(home))
     }
 
     /// The command running a REPORT on `calendar_id`.
@@ -297,7 +292,10 @@ END:VCALENDAR&#13;
         let (script, sent) = Script::new([multistatus(), Vec::new(), multistatus()]);
         let endpoints = script.endpoints();
         let mut client = over(script);
-        client.calendar_list().unwrap();
+        client
+            .app
+            .caldav_calendar_list(&mut client.session)
+            .unwrap();
 
         let mut printer = CapturePrinter::default();
         report("My Cal").execute(&mut printer, client).unwrap();

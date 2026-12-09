@@ -1,17 +1,16 @@
 //! # Vdir client
 //!
-//! calendula's wrapper around its [`VdirHost`], for the
-//! protocol-specific subcommands.
+//! calendula's vdir client, for the protocol-specific subcommands: the
+//! local catalogue io-vdir's operations run on, beside the home directory.
 
 use std::{
     fs,
-    ops::{Deref, DerefMut},
     path::{Component, Path, PathBuf},
 };
 
 use anyhow::{Result, anyhow};
 use io_vdir::{
-    client::{VdirClient as VdirClientMethods, VdirClientError},
+    client::{VdirRun, error::VdirClientError},
     item::{
         copy::VdirItemCopyError, delete::VdirItemDeleteError, get::VdirItemGetError,
         locate::VdirItemLocateError, r#move::VdirItemMoveError,
@@ -21,34 +20,38 @@ use io_vdir::{
 use pimalaya_cli::error::CodedError;
 
 use crate::{
+    app::local::App,
     cli::resolve_account,
     config::VdirConfig,
     error::{ErrorCode, calendar_not_found},
-    vdir::host::VdirHost,
 };
 
 /// A vdir client rooted at the configured home directory.
 pub struct VdirClient {
-    inner: VdirHost,
+    /// The catalogue the operations run on.
+    pub app: App<'static>,
+    /// The directory the collections are listed under.
+    pub root: VdirPath,
 }
 
 impl VdirClient {
     /// Builds the client rooted at the configured home directory.
     ///
-    /// The path arrives shell-expanded, [`VdirConfig::root`] doing
-    /// it at deserialize.
+    /// The path arrives shell-expanded, the loader expanding
+    /// [`VdirConfig::root`].
     pub fn new(config: VdirConfig) -> Self {
         let root = VdirPath::new(config.root.to_string_lossy().into_owned());
 
         Self {
-            inner: VdirHost::new(root),
+            app: App::new(&()),
+            root,
         }
     }
 
     /// The directory of the collection `id`, refused `calendar-not-found`
     /// when the home holds none of that name.
     pub fn collection_path(&self, id: &str) -> Result<VdirPath> {
-        collection_dir(self.root(), id)
+        collection_dir(&self.root, id)
             .ok_or_else(|| calendar_not_found(format!("Collection `{id}` not found")))
     }
 }
@@ -85,7 +88,7 @@ pub(crate) fn check_item_absent(
     id: &str,
     verb: &str,
 ) -> Result<()> {
-    match client.item_locate(target, id) {
+    match client.app.vdir_item_locate(target, id) {
         Ok(_) => {
             let message = format!(
                 "Cannot {verb} item `{id}` into `{target_name}`: it holds an item of that id already"
@@ -106,20 +109,6 @@ pub(crate) fn is_dir_name(id: &str) -> bool {
     match (components.next(), components.next()) {
         (Some(Component::Normal(name)), None) => name == id,
         _ => false,
-    }
-}
-
-impl Deref for VdirClient {
-    type Target = VdirHost;
-
-    fn deref(&self) -> &Self::Target {
-        &self.inner
-    }
-}
-
-impl DerefMut for VdirClient {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
     }
 }
 

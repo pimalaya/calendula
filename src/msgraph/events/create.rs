@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_msgraph::v1::client::MsgraphClient as _;
+use io_msgraph::v1::client::MsgraphRun;
 use pimalaya_cli::printer::Printer;
 
 use crate::msgraph::{
@@ -29,7 +29,8 @@ impl MsgraphEventCreateCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: MsgraphClient) -> Result<()> {
         let event = self.json.read()?;
         let created = client
-            .event_create(self.calendar.as_deref(), &event)
+            .app
+            .msgraph_event_create(&mut client.session, self.calendar.as_deref(), &event)
             .map_err(calendar_refusal)?
             .response;
 

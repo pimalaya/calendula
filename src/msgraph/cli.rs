@@ -51,7 +51,6 @@ mod tests {
     use crate::msgraph::{
         backend::scripted::{answering, refusal},
         cli::MsgraphCommand,
-        client::MsgraphClient,
         request::MsgraphRequestCommand,
     };
 
@@ -60,7 +59,7 @@ mod tests {
     #[test]
     fn a_single_read_prints_what_graph_sent() {
         let event = r#"{"id":"E1","subject":"Standup","transactionId":"t1"}"#;
-        let client = MsgraphClient::new(answering(&[(200, event)]).into_client());
+        let client = answering(&[(200, event)]).into_client();
         let mut printer = CapturePrinter::default();
 
         let command =
@@ -83,7 +82,7 @@ mod tests {
     #[test]
     fn a_refused_request_is_the_result() {
         let backend = answering(&[(403, &refusal("ErrorAccessDenied"))]);
-        let client = MsgraphClient::new(backend.into_client());
+        let client = backend.into_client();
         let mut printer = CapturePrinter::default();
 
         let command = MsgraphCommand::Request(MsgraphRequestCommand {

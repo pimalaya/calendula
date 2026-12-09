@@ -5,7 +5,7 @@
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use io_vdir::{client::VdirClient as _, collection::VdirCollection, path::VdirPath};
+use io_vdir::{client::VdirRun, collection::VdirCollection};
 use pimalaya_cli::printer::Printer;
 
 use crate::{
@@ -48,11 +48,11 @@ impl VdirCollectionCreateCommand {
             bail!("Collection id `{}` is not one directory name", self.id);
         }
 
-        if collection_dir(client.root(), &self.id).is_some() {
+        if collection_dir(&client.root, &self.id).is_some() {
             return Err(calendar_duplicate(&self.id));
         }
 
-        let path = VdirPath::new(client.root().as_str()).join(&self.id);
+        let path = client.root.join(&self.id);
         let collection = VdirCollection {
             path,
             display_name: self.display_name,
@@ -60,7 +60,7 @@ impl VdirCollectionCreateCommand {
             color: self.color,
         };
 
-        client.collection_create(&collection)?;
+        client.app.vdir_collection_create(&collection)?;
 
         printer.out(IdReceipt {
             id: self.id,

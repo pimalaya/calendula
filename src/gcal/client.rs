@@ -1,78 +1,42 @@
 //! # Google Calendar client
 //!
-//! calendula's HTTP host serving the Google Calendar API, built from a
-//! [`GcalConfig`]: the host implements io-gcal's [`GcalClientMethods`]
-//! over the bearer token its [`GcalContext`] holds.
+//! calendula's Google Calendar client, built from a [`GcalConfig`]: the
+//! remote catalogue and io-gcal's [`GcalSession`], holding the bearer
+//! token.
 //!
 //! There is no discovery step: the Calendar API lives at one well-known
 //! base URL, and the connection opens at the first request, through the
 //! proxy the account names.
 
-use std::{
-    ops::{Deref, DerefMut},
-    path::PathBuf,
-    pin::pin,
-};
+use std::path::PathBuf;
 
 use anyhow::{Result, anyhow};
+use io_free::run::Run;
 use io_gcal::v3::{
-    client::{GcalClient as GcalClientMethods, GcalClientError},
-    send::{GcalApiError, GcalSendError, gcal_api_url, gcal_request, gcal_request_json},
+    client::GcalSession,
+    send::{GcalApiError, GcalSendError, gcal_api_url, gcal_request, gcal_request_json, gcal_send},
 };
-use io_http::rfc3986::query::http_query_append;
+use io_http::{rfc3986::query::http_query_append, rfc9110::request::HttpRequest};
 use pimalaya_config::secret::SecretResolver;
 use secrecy::{ExposeSecret, SecretString};
-use serde::Serialize;
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
 use crate::{
     account::context::Account,
+    app::{local, remote::App},
     cli::resolve_account,
-    config::{GcalConfig, ProxyConfig, default_gcal_alpn},
+    config::{GcalConfig, default_gcal_alpn},
     error::{ErrorCode, recoded},
-    http::HttpHost,
 };
 
-/// calendula's HTTP host serving the Google Calendar API.
-pub type GcalHost = HttpHost<GcalContext>;
-
-/// What io-gcal's client trait reads off the host.
-pub struct GcalContext {
-    /// The `Authorization` header value every request carries (`Bearer
-    /// <token>`).
-    pub http_auth: SecretString,
-}
-
-impl GcalClientMethods for GcalHost {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GcalClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        GcalClientError: From<E>,
-    {
-        let coroutine = pin!(coroutine);
-        Ok(self.pump(coroutine)?)
-    }
-
-    fn http_auth(&self) -> &SecretString {
-        &self.context.http_auth
-    }
-}
-
-#[cfg(test)]
-impl GcalHost {
-    /// A host over `script` sending `token`.
-    pub fn scripted_token(script: crate::http_script::Script, token: &str) -> Self {
-        let context = GcalContext {
-            http_auth: SecretString::from(format!("Bearer {token}")),
-        };
-
-        Self::scripted(script, context)
-    }
-}
-
-/// A Calendar host bundled with the merged runtime [`Account`].
+/// A Calendar client bundled with the merged runtime [`Account`], for the
+/// `gcal` commands.
 pub struct GcalClient {
-    inner: GcalHost,
+    /// The catalogue the requests run on.
+    pub app: App<'static>,
+    /// The token and the connections.
+    pub session: GcalSession,
     /// The name of the account the client runs for.
     pub name: String,
     /// The account the protocol-specific subcommands take defaults from.
@@ -80,22 +44,18 @@ pub struct GcalClient {
 }
 
 impl GcalClient {
-    /// Wraps a Calendar host.
-    pub fn new(inner: GcalHost, name: String, account: Account) -> Self {
-        Self {
-            inner,
-            name,
-            account,
-        }
+    /// What the Calendar API answers `request`, parsed as `T`, the
+    /// passthrough of the commands io-gcal does not cover.
+    pub fn raw<T: DeserializeOwned>(&mut self, request: HttpRequest) -> Result<T, GcalSendError> {
+        let Self { app, session, .. } = self;
+        app.run(|io| session.run(io, async |http, _| gcal_send(http, request).await))
     }
-}
 
-impl GcalClient {
     /// The resource at `segments` under the Calendar API, as Google sent
     /// it.
     pub fn raw_get(&mut self, segments: &[&str]) -> Result<Value> {
         let url = gcal_api_url(segments)?;
-        let request = gcal_request(self.http_auth(), "GET", url)?;
+        let request = gcal_request(&self.session.http_auth, "GET", url)?;
         Ok(self.raw(request)?)
     }
 
@@ -103,7 +63,7 @@ impl GcalClient {
     /// Google sent it.
     pub fn raw_post<B: Serialize>(&mut self, segments: &[&str], body: &B) -> Result<Value> {
         let url = gcal_api_url(segments)?;
-        let request = gcal_request_json(self.http_auth(), "POST", url, body, None)?;
+        let request = gcal_request_json(&self.session.http_auth, "POST", url, body, None)?;
         Ok(self.raw(request)?)
     }
 
@@ -125,7 +85,7 @@ impl GcalClient {
                 url.query_pairs_mut().append_pair("pageToken", token);
             }
 
-            let request = gcal_request(self.http_auth(), "GET", url)?;
+            let request = gcal_request(&self.session.http_auth, "GET", url)?;
             let mut page: Map<String, Value> = self.raw(request)?;
 
             if let Some(Value::Array(page_items)) = page.remove("items") {
@@ -140,22 +100,34 @@ impl GcalClient {
     }
 }
 
-impl Deref for GcalClient {
-    type Target = GcalHost;
+#[cfg(test)]
+impl GcalClient {
+    /// A client over `script` sending `token`, for an account of no
+    /// defaults.
+    pub fn scripted(script: crate::http_script::Script, token: &str) -> Self {
+        let (app, session) = scripted(script, token);
 
-    fn deref(&self) -> &Self::Target {
-        &self.inner
+        Self {
+            app,
+            session,
+            name: String::new(),
+            account: Account::default(),
+        }
     }
 }
 
-impl DerefMut for GcalClient {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
-    }
+/// A catalogue over `script` and a session sending `token`, its idle
+/// connections reused unchecked so that each read takes the next canned
+/// response.
+#[cfg(test)]
+pub fn scripted(script: crate::http_script::Script, token: &str) -> (App<'static>, GcalSession) {
+    let mut session = GcalSession::new(SecretString::from(format!("Bearer {token}")));
+    session.layer.probe = false;
+    (App::scripted(script), session)
 }
 
 /// Loads the configuration, picks the active account, then opens the
-/// host.
+/// client.
 ///
 /// Bails when the account carries no `[gcal]` block.
 pub fn build_gcal_client(
@@ -170,42 +142,41 @@ pub fn build_gcal_client(
         .ok_or_else(|| anyhow!("Google Calendar configuration is missing for account `{name}`"))?;
 
     let account = Account::from(config).merge(Account::from(account_config));
-    let inner = connect(&gcal_config, &mut SecretResolver::new())?;
+    let (app, session) = connect(&gcal_config, &mut SecretResolver::new())?;
 
-    Ok(GcalClient::new(inner, name, account))
+    Ok(GcalClient {
+        app,
+        session,
+        name,
+        account,
+    })
 }
 
-/// Opens a host sending the configured bearer token, resolved through
-/// `resolver` so a command another backend of the same account names too
-/// is spawned once.
+/// Opens a catalogue and a session sending the configured bearer token,
+/// resolved through `resolver` so a command another backend of the same
+/// account names too is spawned once.
 ///
 /// The connection opens at the first request, through the account's
 /// proxy. The account's `gcal.alpn` wins, else [`default_gcal_alpn`] pins
 /// the HTTP/1.1 io-http is the only client for.
-pub fn connect(config: &GcalConfig, resolver: &mut SecretResolver) -> Result<GcalHost> {
-    let token = resolver.resolve(config.auth.token.clone())?;
-    let alpn = config.alpn.clone().unwrap_or_else(default_gcal_alpn);
-    let tls = config.tls.clone().into_tls(alpn);
-    let proxy = ProxyConfig::resolve(config.proxy.clone(), resolver)?;
-    let context = GcalContext {
-        http_auth: SecretString::from(format!("Bearer {}", token.expose_secret())),
-    };
+pub fn connect(
+    config: &GcalConfig,
+    resolver: &mut SecretResolver,
+) -> Result<(App<'static>, GcalSession)> {
+    let token = local::App::local().run(|io| resolver.resolve(io, &config.auth.token))?;
+    let app = App::from_tables(&config.tls, config.proxy.as_ref(), resolver)?;
 
-    Ok(GcalHost::new(tls, proxy, context))
-}
+    let http_auth = SecretString::from(format!("Bearer {}", token.expose_secret()));
+    let mut session = GcalSession::new(http_auth);
+    session.layer.alpn = config.alpn.clone().unwrap_or_else(default_gcal_alpn);
 
-/// The Calendar API's own answer in a client error, if it is one.
-fn api_of(err: &GcalClientError) -> Option<&GcalApiError> {
-    match err {
-        GcalClientError::Send(send) => send.api(),
-        GcalClientError::Transport(_) => None,
-    }
+    Ok((app, session))
 }
 
 /// The code of a Calendar refusal in an error chain: [`google_code`]'s,
 /// else a 412 `precondition-failed`.
 pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
-    let err = api_of(cause.downcast_ref::<GcalClientError>()?)?;
+    let err = cause.downcast_ref::<GcalSendError>()?.api()?;
 
     match err.status {
         412 => Some(ErrorCode::PreconditionFailed),
@@ -215,8 +186,8 @@ pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<
 
 /// The failure of a request naming one event: a 404 or a 410 is
 /// `event-not-found`, the event gone or never there.
-pub fn item_refusal(err: GcalClientError) -> anyhow::Error {
-    match api_of(&err).map(|api| api.status) {
+pub fn item_refusal(err: GcalSendError) -> anyhow::Error {
+    match err.api().map(|api| api.status) {
         Some(404 | 410) => recoded(ErrorCode::EventNotFound, err),
         _ => err.into(),
     }
@@ -227,8 +198,8 @@ pub fn item_refusal(err: GcalClientError) -> anyhow::Error {
 /// every parameter of that request, so a 400 refuses the event it sends,
 /// a field missing or a value Google does not take. The answer is handed
 /// back otherwise.
-pub fn invalid_event(err: GcalClientError) -> Result<anyhow::Error, GcalClientError> {
-    match api_of(&err).map(|api| api.status) {
+pub fn invalid_event(err: GcalSendError) -> Result<anyhow::Error, GcalSendError> {
+    match err.api().map(|api| api.status) {
         Some(400) => Ok(recoded(ErrorCode::EventInvalid, err)),
         _ => Err(err),
     }
@@ -301,7 +272,7 @@ fn squeeze(text: &str) -> String {
 pub(crate) fn refusal(
     cause: &(dyn std::error::Error + 'static),
 ) -> Option<crate::shared::refusal::Refusal> {
-    let err = api_of(cause.downcast_ref::<GcalClientError>()?)?;
+    let err = cause.downcast_ref::<GcalSendError>()?.api()?;
 
     Some(crate::shared::refusal::Refusal {
         status: Some(err.status),

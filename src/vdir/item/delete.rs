@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_vdir::client::VdirClient as _;
+use io_vdir::client::VdirRun;
 use pimalaya_cli::printer::Printer;
 
 use crate::{shared::receipt::IdReceipt, vdir::client::VdirClient};
@@ -25,7 +25,7 @@ pub struct VdirItemDeleteCommand {
 impl VdirItemDeleteCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: VdirClient) -> Result<()> {
         let path = client.collection_path(&self.collection)?;
-        client.item_delete(&path, &self.id)?;
+        client.app.vdir_item_delete(&path, &self.id)?;
 
         printer.out(IdReceipt {
             id: self.id,

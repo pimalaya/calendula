@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_vdir::{client::VdirClient as _, item::store::VdirItemStoreMode};
+use io_vdir::{client::VdirRun, item::store::VdirItemStoreMode};
 use pimalaya_cli::printer::Printer;
 
 use crate::{
@@ -32,11 +32,13 @@ pub struct VdirItemUpdateCommand {
 impl VdirItemUpdateCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: VdirClient) -> Result<()> {
         let path = client.collection_path(&self.collection)?;
-        let kind = client.item_get(&path, &self.id)?.kind;
+        let kind = client.app.vdir_item_get(&path, &self.id)?.kind;
         let contents = self.input.read()?;
 
         let mode = VdirItemStoreMode::Replace;
-        client.item_store(&path, Some(&self.id), kind, contents, mode)?;
+        client
+            .app
+            .vdir_item_store(&path, Some(&self.id), kind, contents, mode)?;
 
         printer.out(IdReceipt {
             id: self.id,

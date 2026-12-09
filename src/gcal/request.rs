@@ -5,10 +5,7 @@
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use io_gcal::v3::{
-    client::GcalClient as _,
-    send::{GCAL_API_BASE, gcal_request, gcal_request_json},
-};
+use io_gcal::v3::send::{GCAL_API_BASE, gcal_request, gcal_request_json};
 use pimalaya_cli::printer::Printer;
 use serde_json::Value;
 use url::Url;
@@ -39,7 +36,7 @@ pub struct GcalRequestCommand {
 impl GcalRequestCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: GcalClient) -> Result<()> {
         let url = resolve_url(&self.path)?;
-        let auth = client.http_auth().clone();
+        let auth = client.session.http_auth.clone();
         let method = self.method.to_ascii_uppercase();
 
         let request = match method.as_str() {
@@ -76,11 +73,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{
-        account::context::Account,
-        gcal::client::GcalHost,
-        http_script::{self, Script},
-    };
+    use crate::http_script::{self, Script};
 
     /// A path is joined onto the Calendar base, the body sent as given,
     /// and the answer prints raw under `response`.
@@ -92,11 +85,10 @@ mod tests {
             "application/json",
             &answer.to_string(),
         )]);
-        let client = GcalClient::new(
-            GcalHost::scripted_token(script, "made-up"),
-            "perso".into(),
-            Account::default(),
-        );
+        let client = GcalClient {
+            name: "perso".into(),
+            ..GcalClient::scripted(script, "made-up")
+        };
 
         let command = GcalRequestCommand {
             method: "post".into(),
@@ -117,11 +109,10 @@ mod tests {
     #[test]
     fn an_unknown_method_is_refused() {
         let (script, _) = Script::new([]);
-        let client = GcalClient::new(
-            GcalHost::scripted_token(script, "made-up"),
-            "perso".into(),
-            Account::default(),
-        );
+        let client = GcalClient {
+            name: "perso".into(),
+            ..GcalClient::scripted(script, "made-up")
+        };
         let command = GcalRequestCommand {
             method: "head".into(),
             path: "colors".into(),
@@ -138,11 +129,10 @@ mod tests {
     #[test]
     fn a_url_off_the_api_origin_sends_nothing() {
         let (script, requests) = Script::new([]);
-        let client = GcalClient::new(
-            GcalHost::scripted_token(script, "made-up"),
-            "perso".into(),
-            Account::default(),
-        );
+        let client = GcalClient {
+            name: "perso".into(),
+            ..GcalClient::scripted(script, "made-up")
+        };
         let command = GcalRequestCommand {
             method: "get".into(),
             path: "https://collector.example.org/calendar/v3/colors".into(),

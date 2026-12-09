@@ -6,7 +6,7 @@ use core::fmt;
 
 use anyhow::Result;
 use clap::Parser;
-use io_vdir::client::VdirClient as _;
+use io_vdir::client::VdirRun;
 use pimalaya_cli::printer::Printer;
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -34,7 +34,7 @@ pub struct VdirItemGetCommand {
 impl VdirItemGetCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: VdirClient) -> Result<()> {
         let path = client.collection_path(&self.collection)?;
-        let item = client.item_get(&path, &self.id)?;
+        let item = client.app.vdir_item_get(&path, &self.id)?;
 
         let out = VdirItemGetOutput {
             id: self.id,

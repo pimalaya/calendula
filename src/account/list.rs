@@ -11,7 +11,6 @@ use pimalaya_cli::{
     account::{AccountListOutput, AccountRow},
     printer::Printer,
 };
-use pimalaya_config::toml::TomlConfig;
 
 use crate::config::Config;
 
@@ -70,7 +69,7 @@ mod tests {
             .unwrap_err();
 
         let missing = err.downcast_ref::<ConfigMissingError>().unwrap();
-        assert_eq!(missing.path, paths[0]);
+        assert_eq!(missing.path, paths[0].to_string_lossy());
         assert!(err.to_string().contains(&paths[0].display().to_string()));
     }
 }

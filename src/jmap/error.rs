@@ -11,7 +11,7 @@ use io_jmap::{
     calendars::{
         calendar::set::JmapCalendarSetItemError, calendar_event::set::JmapCalendarEventSetItemError,
     },
-    client::JmapClientError,
+    client::error::JmapClientError,
     rfc8620::{error::JmapMethodError, send::JmapSendError},
 };
 

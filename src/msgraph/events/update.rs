@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_msgraph::v1::client::MsgraphClient as _;
+use io_msgraph::v1::client::MsgraphRun;
 use pimalaya_cli::printer::Printer;
 
 use crate::msgraph::{
@@ -30,7 +30,8 @@ impl MsgraphEventUpdateCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: MsgraphClient) -> Result<()> {
         let event = self.json.read()?;
         let updated = client
-            .event_update(&self.event_id, &event)
+            .app
+            .msgraph_event_update(&mut client.session, &self.event_id, &event)
             .map_err(event_refusal)?
             .response;
 

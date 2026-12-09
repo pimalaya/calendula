@@ -9,7 +9,7 @@ use std::fmt;
 use anyhow::Result;
 use clap::Parser;
 use io_webdav::{
-    client::WebdavClient as _,
+    client::WebdavRun,
     rfc4791::{calendar::CaldavCalendar, item::CaldavItemRef},
 };
 use pimalaya_cli::{
@@ -49,7 +49,8 @@ impl CaldavPropfindCommand {
         match self.calendar_id {
             None => {
                 let rows = client
-                    .calendar_list()?
+                    .app
+                    .caldav_calendar_list(&mut client.session)?
                     .into_iter()
                     .map(CalendarRow::from)
                     .collect();
@@ -59,7 +60,7 @@ impl CaldavPropfindCommand {
                 ))
             }
             Some(id) => {
-                let enumerated = client.item_enum(&id, "")?;
+                let enumerated = client.app.caldav_item_enum(&mut client.session, &id, "")?;
 
                 printer.out(CaldavPropfindOutput::Items(CaldavPropfindItemsOutput {
                     rows: enumerated.refs.into_iter().map(ItemRefRow::from).collect(),
@@ -247,7 +248,7 @@ mod tests {
 
     use super::CaldavPropfindCommand;
     use crate::{
-        caldav::client::{CaldavClient, CaldavHost},
+        caldav::client::CaldavClient,
         http_script::{self, Requests, Script},
     };
 
@@ -286,8 +287,7 @@ mod tests {
         let (script, requests) = Script::new([http_script::response(207, "application/xml", body)]);
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/dav/").unwrap();
-        let inner = CaldavHost::from_parts(script, base, Some(home));
-        (CaldavClient::new(inner), requests)
+        (CaldavClient::from_parts(script, base, Some(home)), requests)
     }
 
     /// What `propfind` prints for `calendar_id`.

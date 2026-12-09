@@ -122,11 +122,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{
-        account::context::Account,
-        gcal::client::GcalHost,
-        http_script::{self, Script},
-    };
+    use crate::http_script::{self, Script};
 
     /// Every entry of every page prints as Google sent it, a key calendula
     /// never read (`conferenceProperties`) kept, the second page asked by
@@ -151,11 +147,10 @@ mod tests {
             http_script::response(200, "application/json", &first),
             http_script::response(200, "application/json", &second),
         ]);
-        let client = GcalClient::new(
-            GcalHost::scripted_token(script, "made-up"),
-            "perso".into(),
-            Account::default(),
-        );
+        let client = GcalClient {
+            name: "perso".into(),
+            ..GcalClient::scripted(script, "made-up")
+        };
 
         let mut printer = CapturePrinter::default();
         let command = GcalCalendarListCommand { show_hidden: false };

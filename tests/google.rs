@@ -92,19 +92,38 @@ mod anonymous {
 mod credentialed {
     use std::{collections::BTreeSet, sync::OnceLock, time::Duration};
 
+    use io_free_hosts::net::view::NetView;
     use io_oauth::{
-        client::{Oauth20Client, Oauth20ClientStd},
+        client::{Oauth20Run, Oauth20Session},
         rfc7523::{
             assertion::{Oauth20JwtBearerClaims, Oauth20JwtBearerKey},
             auth_grant::Oauth20JwtBearerGrantRequestParams,
         },
     };
-    use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
     use secrecy::ExposeSecret;
     use serde_json::Value;
     use tempfile::TempDir;
 
     use crate::{common::*, write_caldav_account, write_gcal_account};
+
+    io_free::app! {
+        net: io_free_hosts::net::std;
+        env: io_free_hosts::env::std;
+        time: io_free_hosts::time::std;
+    }
+
+    /// The network settings a token is minted with: the default profile,
+    /// each socket operation waiting a minute at most.
+    fn view() -> NetView {
+        let timeout = Some(Duration::from_secs(60));
+
+        NetView {
+            connect_timeout: timeout,
+            read_timeout: timeout,
+            write_timeout: timeout,
+            ..NetView::default()
+        }
+    }
 
     /// The user acted as when `CALENDULA_GOOGLE_SERVICE_ACCOUNT_SUBJECT`
     /// is unset.
@@ -163,12 +182,9 @@ mod credentialed {
         let signer = Oauth20JwtBearerKey::from_pkcs8_pem(pem)
             .unwrap_or_else(|_| panic!("{KEY_VAR} holds no PKCS#8 key"));
 
-        let mut host = NetHost::new(Tls::default(), Proxy::default());
-        let timeout = Some(Duration::from_secs(60));
-        host.set_connect_timeout(timeout);
-        host.set_read_timeout(timeout);
-        host.set_write_timeout(timeout);
-        let mut client = Oauth20ClientStd::new(host, endpoint.parse().unwrap(), email);
+        let view = view();
+        let mut app = App::new(&view);
+        let mut session = Oauth20Session::new(endpoint.parse().unwrap(), email);
 
         let subject = subject();
         let claims = Oauth20JwtBearerClaims {
@@ -178,7 +194,7 @@ mod credentialed {
             ..Default::default()
         };
         let validity = Duration::from_secs(600);
-        let assertion = client
+        let assertion = session
             .jwt_bearer_assertion_sign(&signer, claims, None, validity)
             .unwrap_or_else(|_| panic!("cannot sign the assertion"));
 
@@ -187,7 +203,7 @@ mod credentialed {
             scope: BTreeSet::new(),
         };
 
-        match client.jwt_bearer_grant_request(params) {
+        match app.oauth20_jwt_bearer_grant_request(&mut session, params) {
             Ok(Ok(success)) => success.access_token.expose_secret().to_owned(),
             Ok(Err(err)) => panic!(
                 "token refused: {:?}: {:?}",

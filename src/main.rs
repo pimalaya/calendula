@@ -22,20 +22,20 @@
 //! clients run on, with the layer keeping their connections, and `ical`
 //! the iCalendar parser and editor.
 //!
-//! The `pimalaya_cli`, `pimalaya_config` and `pimalaya_stream` toolkits supply
-//! the clap scaffolding, the printer and its plain text shapes, the welcome,
-//! the REPL and MCP core; the TOML loading, the accounts and the secrets;
-//! and the hosts answering network and filesystem requests, with their TLS
-//! providers. Every coroutine lives in those libraries and calendula
-//! implements none.
+//! The `pimalaya_cli` and `pimalaya_config` toolkits supply the clap
+//! scaffolding, the printer and its plain text shapes, the welcome, the REPL
+//! and MCP core; the TOML loading, the accounts, the secrets and the `tls`
+//! and `proxy` tables. io-free-hosts supplies the modules answering the
+//! network, filesystem, environment, process and random requests, with
+//! their TLS providers and the proxy decision. Every coroutine lives in
+//! those libraries and calendula implements none.
 //!
-//! calendula is an io-free host: it runs those coroutines on hosts of its
-//! own. [`http`] runs io-http's layer over pimalaya-stream's `NetHost`, one
-//! connection per origin, and serves the four network backends, each
-//! implementing its library's client trait over the context it gives the
-//! host; [`vdir::host`] answers io-vdir's filesystem requests with
-//! pimalaya-stream's `FsHost`; [`net`] holds their one deadline. io-pimdir's
-//! blocking client does its own I/O.
+//! calendula runs those coroutines on io-free catalogues of its own
+//! ([`app`]): the local one loads the configuration, runs the secret
+//! commands and serves the vdir store; the remote one serves each network
+//! backend, whose client holds an `App` built from its `tls` and `proxy`
+//! tables beside its library's session, and calls the library's extension
+//! traits on it. io-pimdir's blocking client does its own I/O.
 //!
 //! ## The cross-protocol layer calendula owns
 //!
@@ -221,6 +221,7 @@
 //! why the README documents no per-command usage.
 
 mod account;
+mod app;
 mod backend;
 #[cfg(feature = "caldav")]
 mod caldav;
@@ -230,13 +231,6 @@ mod config;
 mod error;
 #[cfg(feature = "gcal")]
 mod gcal;
-#[cfg(any(
-    feature = "caldav",
-    feature = "jmap",
-    feature = "gcal",
-    feature = "msgraph"
-))]
-mod http;
 #[cfg(all(
     test,
     any(
@@ -253,13 +247,6 @@ mod json_schema;
 mod mcp;
 #[cfg(feature = "msgraph")]
 mod msgraph;
-#[cfg(any(
-    feature = "caldav",
-    feature = "jmap",
-    feature = "gcal",
-    feature = "msgraph"
-))]
-mod net;
 #[cfg(feature = "pimdir")]
 mod pimdir;
 mod repl;
@@ -268,7 +255,7 @@ mod shared;
 #[cfg(feature = "vdir")]
 mod vdir;
 
-use std::process;
+use std::{path::Path, process};
 
 use anyhow::Result;
 use clap::CommandFactory;
@@ -279,7 +266,7 @@ use pimalaya_cli::{
     printer::StdoutPrinter,
     welcome::{is_wanted, shipped_sample},
 };
-use pimalaya_config::toml::{ConfigMissingError, TomlConfig};
+use pimalaya_config::toml::ConfigMissingError;
 use simd_cpu::SimdCpu;
 
 use crate::{
@@ -306,7 +293,8 @@ fn main() {
         && is_wanted(&printer)
     {
         let sample = shipped_sample("calendula");
-        let welcome = cli::welcome(&missing.path, &config_paths, sample.as_deref());
+        let path = Path::new(&missing.path);
+        let welcome = cli::welcome(path, &config_paths, sample.as_deref());
         eprint!("{welcome}");
         process::exit(EXIT_FAILURE);
     }

@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_gcal::v3::{client::GcalClient as _, rest::acl::GcalAclRule};
+use io_gcal::v3::{client::GcalRun, rest::acl::GcalAclRule};
 use pimalaya_cli::printer::Printer;
 
 use crate::{
@@ -43,7 +43,12 @@ impl GcalAclCreateCommand {
             ..Default::default()
         };
 
-        let created = client.acl_rule_insert(&calendar_id, &rule, Some(self.notify))?;
+        let created = client.app.gcal_acl_rule_insert(
+            &mut client.session,
+            &calendar_id,
+            &rule,
+            Some(self.notify),
+        )?;
         let id = created.id.unwrap_or_default();
 
         printer.out(IdReceipt {

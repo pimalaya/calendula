@@ -15,13 +15,13 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{ExitStatus, Stdio},
+    process::{Command, ExitStatus, Stdio},
 };
 
 use anyhow::{Context, Error, Result, anyhow, bail};
 use log::{debug, info};
 use pimalaya_cli::{file::private_options, printer::Printer, prompt, shell::quote};
-use pimalaya_config::command::{self, CommandConfig};
+use pimalaya_config::command::CommandConfig;
 
 use crate::shared::{ical::check, uuid::uuid_v4};
 
@@ -118,19 +118,24 @@ impl IcalComposer {
 
     /// Spawns the composer on `path`, inheriting every stream.
     fn spawn(&self, path: &Path) -> Result<ExitStatus> {
-        let mut command = match &self.command {
+        let argv = match &self.command {
             // NOTE: a shell invoked as `sh -c <line> <path>` binds the path
             // to `$0` rather than passing it on, so a shell composer takes
             // it interpolated into the line instead.
             CommandConfig::Shell(line) => {
-                command::shell(&format!("{line} {}", quote(&path.to_string_lossy())))
+                let line = format!("{line} {}", quote(&path.to_string_lossy()));
+                CommandConfig::Shell(line).argv()
             }
-            CommandConfig::Argv { .. } => {
-                let mut command = self.command.to_command();
-                command.arg(path);
-                command
-            }
+            CommandConfig::Argv { .. } => self.command.argv(),
         };
+
+        let (program, args) = argv.split_first().context("Composer command is empty")?;
+        let mut command = Command::new(program);
+        command.args(args);
+
+        if let CommandConfig::Argv { .. } = &self.command {
+            command.arg(path);
+        }
 
         info!("spawning the composer on {path:?}");
 

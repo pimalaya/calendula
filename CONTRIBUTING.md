@@ -23,18 +23,18 @@ Each backend sits behind its own cargo feature, and a network backend needs one 
 
 | Feature       | What it pulls in                                                          |
 |---------------|---------------------------------------------------------------------------|
-| `caldav`      | io-webdav (`client`) on the HTTP host: the CalDAV backend                 |
-| `jmap`        | io-jmap (`client`) on the HTTP host and ical-rs's JSCalendar conversion: the JMAP for Calendars backend |
-| `gcal`        | io-gcal (`client`) on the HTTP host: the Google Calendar API v3 backend and its iCalendar projection |
-| `msgraph`     | io-msgraph (`client`) on the HTTP host: the Microsoft Graph calendar backend and its iCalendar projection |
-| `vdir`        | io-vdir (`client`) on pimalaya-stream's `FsHost`: the local vdir home     |
+| `caldav`      | io-webdav (`client`) on the remote catalogue: the CalDAV backend          |
+| `jmap`        | io-jmap (`client`) on the remote catalogue and ical-rs's JSCalendar conversion: the JMAP for Calendars backend |
+| `gcal`        | io-gcal (`client`) on the remote catalogue: the Google Calendar API v3 backend and its iCalendar projection |
+| `msgraph`     | io-msgraph (`client`) on the remote catalogue: the Microsoft Graph calendar backend and its iCalendar projection |
+| `vdir`        | io-vdir (`client`) on the local catalogue: the local vdir home            |
 | `pimdir`      | io-pimdir with its search index: the local pimdir store, its own blocking client |
-| `rustls-ring` | Rustls with the ring crypto provider, the default TLS provider, on pimalaya-stream alone |
-| `rustls-aws`  | Rustls with the aws-lc crypto provider, on pimalaya-stream alone          |
-| `native-tls`  | the platform TLS stack, on pimalaya-stream alone                          |
+| `rustls-ring` | Rustls with the ring crypto provider, the default TLS provider, on io-free-hosts alone |
+| `rustls-aws`  | Rustls with the aws-lc crypto provider, on io-free-hosts alone            |
+| `native-tls`  | the platform TLS stack, on io-free-hosts alone                            |
 | `vendored`    | SQLite, and OpenSSL under `native-tls`, built from source rather than linked |
 
-The four network features run io-http's layer over pimalaya-stream's `NetHost` (src/http.rs), the protocol crates taking their `client` feature and never `std`.
+Every coroutine runs on an io-free catalogue of io-free-hosts' modules (src/app.rs): the local one (files, environment, processes, random bytes) loads the configuration, runs the secret commands and serves vdir; the remote one, one per network backend client, runs io-http's layer and the protocol coroutines over calendula's net module wrapping io-free-hosts' one, which decides each connection's proxy and TLS from the backend's `tls` and `proxy` tables. The protocol crates take their `client` feature and ship no client: calendula calls their extension traits (`WebdavRun`, `JmapRun`, `GcalRun`, `MsgraphRun`, `VdirRun`) on its `App`.
 
 A build with no backend compiles too: it serves `account list`, `completion`, `manual` and `json-schema`, the commands needing a backend failing.
 

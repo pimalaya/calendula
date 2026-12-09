@@ -24,7 +24,7 @@
 use anyhow::{Context, Result, bail};
 use ical::component::IcalComponentKind;
 use io_gcal::v3::{
-    client::GcalClient,
+    client::{GcalRun, GcalSession},
     rest::{
         calendar_list::{GcalCalendarListEntry, list::GcalCalendarListEntryListParams},
         calendars::GcalCalendar,
@@ -41,10 +41,11 @@ use pimalaya_cli::error::CodedError;
 use pimalaya_config::secret::SecretResolver;
 
 use crate::{
+    app::remote::App,
     config::GcalConfig,
     error::{ErrorCode, event_not_found},
     gcal::{
-        client::{GcalHost, connect, invalid_event, item_refusal},
+        client::{connect, invalid_event, item_refusal},
         render::rfc3339,
     },
     shared::{
@@ -60,7 +61,8 @@ const PAGE_SIZE: u32 = 250;
 
 /// The shared-API glue over a connected Google Calendar client.
 pub struct GcalBackend {
-    client: GcalHost,
+    app: App<'static>,
+    session: GcalSession,
 }
 
 impl GcalBackend {
@@ -69,9 +71,8 @@ impl GcalBackend {
     /// The token is resolved through `resolver`, so an account naming
     /// one credential command from several of its backends spawns it once.
     pub fn new(config: GcalConfig, resolver: &mut SecretResolver) -> Result<Self> {
-        Ok(Self {
-            client: connect(&config, resolver)?,
-        })
+        let (app, session) = connect(&config, resolver)?;
+        Ok(Self { app, session })
     }
 
     /// Lists every calendar of the user's calendar list.
@@ -87,7 +88,9 @@ impl GcalBackend {
                 page_token: page_token.as_deref(),
                 ..Default::default()
             };
-            let page = self.client.calendar_list_entry_list(&params)?;
+            let page = self
+                .app
+                .gcal_calendar_list_entry_list(&mut self.session, &params)?;
 
             calendars.extend(page.items.into_iter().map(calendar_from));
 
@@ -118,7 +121,9 @@ impl GcalBackend {
             ..Default::default()
         };
 
-        let created = self.client.calendar_insert(&calendar)?;
+        let created = self
+            .app
+            .gcal_calendar_insert(&mut self.session, &calendar)?;
         let created_id = created.id.unwrap_or_default();
 
         if let Some(id) = id.filter(|id| *id != created_id) {
@@ -154,7 +159,8 @@ impl GcalBackend {
                 ..Default::default()
             };
 
-            self.client.calendar_patch(id, &calendar)?;
+            self.app
+                .gcal_calendar_patch(&mut self.session, id, &calendar)?;
         }
 
         if let Some(Some(color)) = patch.color {
@@ -169,7 +175,7 @@ impl GcalBackend {
     /// Google refuses this on a primary calendar, which surfaces as its own
     /// error.
     pub fn delete_calendar(&mut self, id: &str) -> Result<()> {
-        self.client.calendar_delete(id)?;
+        self.app.gcal_calendar_delete(&mut self.session, id)?;
         Ok(())
     }
 
@@ -214,7 +220,9 @@ impl GcalBackend {
                 ical_uid,
                 ..Default::default()
             };
-            let current = self.client.event_list(calendar_id, &params)?;
+            let current = self
+                .app
+                .gcal_event_list(&mut self.session, calendar_id, &params)?;
 
             events.extend(current.items);
 
@@ -256,8 +264,8 @@ impl GcalBackend {
     /// stub its reads return and its listings leave out.
     fn event(&mut self, calendar_id: &str, item_id: &str) -> Result<GcalEvent> {
         let event = self
-            .client
-            .event_get(calendar_id, item_id, None, None)
+            .app
+            .gcal_event_get(&mut self.session, calendar_id, item_id, None, None)
             .map_err(item_refusal)?;
 
         if event.status == Some(GcalEventStatus::Cancelled) {
@@ -295,7 +303,9 @@ impl GcalBackend {
                 ical_uid: Some(uid),
                 ..Default::default()
             };
-            let current = self.client.event_list(calendar_id, &params)?;
+            let current = self
+                .app
+                .gcal_event_list(&mut self.session, calendar_id, &params)?;
 
             exceptions.extend(
                 current
@@ -361,16 +371,16 @@ impl GcalBackend {
                     ..Default::default()
                 };
                 let created = self
-                    .client
-                    .event_insert(calendar_id, event, &params)
+                    .app
+                    .gcal_event_insert(&mut self.session, calendar_id, event, &params)
                     .map_err(|err| invalid_event(err).unwrap_or_else(Into::into))?;
                 (created, send_updates)
             }
             CreatePath::Import => {
                 let params = GcalEventImportParams::default();
                 let created = self
-                    .client
-                    .event_import(calendar_id, event, &params)
+                    .app
+                    .gcal_event_import(&mut self.session, calendar_id, event, &params)
                     .map_err(|err| invalid_event(err).unwrap_or_else(Into::into))?;
                 (created, Some(GcalSendUpdates::None))
             }
@@ -379,7 +389,10 @@ impl GcalBackend {
         let id = created.id.unwrap_or_default();
 
         if let Err(err) = self.change_instances(calendar_id, &id, &series.instances, mails) {
-            if let Err(undo) = self.client.event_delete(calendar_id, &id, mails, None) {
+            if let Err(undo) =
+                self.app
+                    .gcal_event_delete(&mut self.session, calendar_id, &id, mails, None)
+            {
                 warn!("cannot delete the series `{id}` again: {undo}");
             }
             return Err(err.context("Cannot create the occurrences of the series"));
@@ -403,7 +416,9 @@ impl GcalBackend {
                 ical_uid: Some(uid),
                 ..Default::default()
             };
-            let current = self.client.event_list(calendar_id, &params)?;
+            let current = self
+                .app
+                .gcal_event_list(&mut self.session, calendar_id, &params)?;
 
             let master = current
                 .items
@@ -446,8 +461,15 @@ impl GcalBackend {
             ..Default::default()
         };
 
-        self.client
-            .event_update(calendar_id, item_id, &event, &params, if_match)
+        self.app
+            .gcal_event_update(
+                &mut self.session,
+                calendar_id,
+                item_id,
+                &event,
+                &params,
+                if_match,
+            )
             .map_err(|err| invalid_event(err).unwrap_or_else(item_refusal))?;
 
         self.change_instances(calendar_id, item_id, &series.instances, send_updates)
@@ -491,8 +513,15 @@ impl GcalBackend {
 
             let id = listed.id.clone().unwrap_or_default();
             let merged = instance.clone().merge(&listed);
-            self.client
-                .event_update(calendar_id, &id, &merged, &params, listed.etag.as_deref())
+            self.app
+                .gcal_event_update(
+                    &mut self.session,
+                    calendar_id,
+                    &id,
+                    &merged,
+                    &params,
+                    listed.etag.as_deref(),
+                )
                 .map_err(|err| invalid_event(err).unwrap_or_else(item_refusal))?;
         }
 
@@ -518,8 +547,8 @@ impl GcalBackend {
                 ..Default::default()
             };
             let page = self
-                .client
-                .event_instance_list(calendar_id, master_id, &params)
+                .app
+                .gcal_event_instance_list(&mut self.session, calendar_id, master_id, &params)
                 .map_err(item_refusal)?;
 
             let listed = page
@@ -547,8 +576,14 @@ impl GcalBackend {
         send_updates: Option<SendUpdates>,
     ) -> Result<()> {
         let send_updates = send_updates.map(gcal_send_updates);
-        self.client
-            .event_delete(calendar_id, item_id, send_updates, if_match)
+        self.app
+            .gcal_event_delete(
+                &mut self.session,
+                calendar_id,
+                item_id,
+                send_updates,
+                if_match,
+            )
             .map_err(item_refusal)?;
         Ok(())
     }
@@ -561,8 +596,8 @@ impl GcalBackend {
             ..Default::default()
         };
 
-        self.client
-            .calendar_list_entry_patch(id, &entry, Some(true))?;
+        self.app
+            .gcal_calendar_list_entry_patch(&mut self.session, id, &entry, Some(true))?;
 
         Ok(())
     }
@@ -760,7 +795,7 @@ mod tests {
     use super::*;
     use io_gcal::v3::rest::events::{GcalEventAttendee, GcalEventDateTime, GcalEventPerson};
 
-    use crate::{http_script::Script, shared::event::Event};
+    use crate::{gcal::client::scripted, http_script::Script, shared::event::Event};
 
     /// A backend whose server answers 200 with each of `bodies` in turn.
     fn backend(bodies: &[&str]) -> GcalBackend {
@@ -770,9 +805,8 @@ mod tests {
         };
         let (script, _) = Script::new(bodies.iter().map(response));
 
-        GcalBackend {
-            client: GcalHost::scripted_token(script, "made-up"),
-        }
+        let (app, session) = scripted(script, "made-up");
+        GcalBackend { app, session }
     }
 
     /// A backend whose server answers each `(status, body)` in turn.
@@ -783,9 +817,8 @@ mod tests {
         };
         let (script, _) = Script::new(answers.iter().map(response));
 
-        GcalBackend {
-            client: GcalHost::scripted_token(script, "made-up"),
-        }
+        let (app, session) = scripted(script, "made-up");
+        GcalBackend { app, session }
     }
 
     /// A Calendar error envelope of `status`, naming `reason`.
@@ -797,7 +830,7 @@ mod tests {
 
     /// What `backend` wrote to its scripted server.
     fn written(backend: &mut GcalBackend) -> String {
-        let requests = backend.client.sent();
+        let requests = backend.app.sent();
         let requests = requests.lock().unwrap();
         String::from_utf8_lossy(&requests.concat()).into_owned()
     }

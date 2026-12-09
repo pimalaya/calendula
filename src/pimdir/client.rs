@@ -59,8 +59,8 @@ impl PimdirClient {
     /// the owner's to write, so a root holding no store fails here
     /// rather than listing an empty calendar set.
     ///
-    /// The root arrives shell-expanded, [`PimdirConfig::root`] doing it
-    /// at deserialize.
+    /// The root arrives shell-expanded, the loader expanding
+    /// [`PimdirConfig::root`].
     pub fn new(config: PimdirConfig) -> Result<Self> {
         let root = config.root.clone();
 

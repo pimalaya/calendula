@@ -1,17 +1,19 @@
 //! # JMAP client
 //!
-//! calendula's HTTP host serving JMAP, built from a [`JmapConfig`]: the
-//! host implements io-jmap's [`JmapClientMethods`] over the credential
-//! and the session its [`JmapContext`] holds, the session read when the
-//! host opens and refused when it serves no calendars.
+//! calendula's JMAP client, built from a [`JmapConfig`]: the remote
+//! catalogue and io-jmap's [`JmapClientState`], holding the credential and
+//! the session, read when the client opens and refused when it serves no
+//! calendars.
 
-use std::{pin::pin, sync::Arc};
+#[cfg(test)]
+use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use base64_codec::codec::Base64Codec;
+use io_free::run::Run;
 use io_jmap::{
     calendars::JMAP_CALENDARS_CAPABILITY,
-    client::{JmapClient as JmapClientMethods, JmapClientError},
+    client::{JmapClientState, JmapRun},
     rfc8620::session::JmapSession,
 };
 use pimalaya_config::secret::SecretResolver;
@@ -19,82 +21,59 @@ use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
 use crate::{
-    config::{JmapAuthConfig, JmapConfig, ProxyConfig, parse_server, parse_url},
-    http::HttpHost,
+    app::{local, remote::App},
+    config::{JmapAuthConfig, JmapConfig, parse_server, parse_url},
 };
 
-/// calendula's HTTP host serving JMAP.
-pub type JmapHost = HttpHost<JmapContext>;
-
-/// What io-jmap's client trait reads off the host.
-pub struct JmapContext {
-    /// The `Authorization` header value every request carries.
-    pub http_auth: SecretString,
-    /// The session the methods address, once read, shared with the
-    /// coroutines running against it.
-    pub session: Option<Arc<JmapSession>>,
-}
-
-impl JmapClientMethods for JmapHost {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, JmapClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        JmapClientError: From<E>,
-    {
-        let coroutine = pin!(coroutine);
-        Ok(self.pump(coroutine)?)
-    }
-
-    fn session(&self) -> Option<&Arc<JmapSession>> {
-        self.context.session.as_ref()
-    }
-
-    fn set_session(&mut self, session: Arc<JmapSession>) {
-        self.context.session = Some(session);
-    }
-
-    fn http_auth(&self) -> &SecretString {
-        &self.context.http_auth
-    }
+/// A JMAP client: the catalogue its requests run on, and the state
+/// io-jmap's commands are lent.
+pub struct JmapClient {
+    /// The catalogue the requests run on.
+    pub app: App<'static>,
+    /// The credential, the session and the connections.
+    pub state: JmapClientState,
 }
 
 #[cfg(test)]
-impl JmapHost {
-    /// A host over `script` addressing `session` with `http_auth`.
+impl JmapClient {
+    /// A client over `script` addressing `session` with `http_auth`, its
+    /// idle connections reused unchecked so that each read takes the next
+    /// canned response.
     pub fn from_parts(
         script: crate::http_script::Script,
         http_auth: SecretString,
         session: JmapSession,
     ) -> Self {
-        let context = JmapContext {
-            http_auth,
-            session: Some(Arc::new(session)),
-        };
+        let mut state = JmapClientState::new(http_auth);
+        state.session = Some(Arc::new(session));
+        state.http.probe = false;
 
-        Self::scripted(script, context)
+        Self {
+            app: App::scripted(script),
+            state,
+        }
     }
 }
 
-/// Opens a JMAP host and reads its session, a bare server name discovered
-/// through `/.well-known/jmap`.
+/// Opens a JMAP client and reads its session, a bare server name
+/// discovered through `/.well-known/jmap`.
 ///
-/// The credential goes through `resolver`, so an account naming one
-/// credential command from several of its backends spawns it once.
-pub fn connect(config: JmapConfig, resolver: &mut SecretResolver) -> Result<JmapHost> {
+/// The credential and the proxy password go through `resolver`, so an
+/// account naming one credential command from several of its backends
+/// spawns it once.
+pub fn connect(config: JmapConfig, resolver: &mut SecretResolver) -> Result<JmapClient> {
     let http_auth = http_auth(config.auth, resolver)?;
     let url = parse_jmap_server(&config.server)?;
-    let tls = config.tls.into_tls(config.alpn);
-    let proxy = ProxyConfig::resolve(config.proxy, resolver)?;
-    let context = JmapContext {
-        http_auth,
-        session: None,
-    };
+    let app = App::from_tables(&config.tls, config.proxy.as_ref(), resolver)?;
 
-    let mut host = JmapHost::new(tls, proxy, context);
-    let session = host.session_get(&url)?;
-    check_session(session)?;
+    let mut state = JmapClientState::new(http_auth);
+    state.http.alpn = config.alpn;
 
-    Ok(host)
+    let mut client = JmapClient { app, state };
+    let session = client.app.jmap_session_get(&mut client.state, &url)?;
+    check_session(&session)?;
+
+    Ok(client)
 }
 
 /// The URL of the `jmap.server` key: a bare authority over `https`, the
@@ -134,13 +113,15 @@ pub fn check_session(session: &JmapSession) -> Result<()> {
 /// Renders a [`JmapAuthConfig`] as the `Authorization` header value.
 pub fn http_auth(config: JmapAuthConfig, resolver: &mut SecretResolver) -> Result<SecretString> {
     match config {
-        JmapAuthConfig::Header(header) => Ok(resolver.resolve(header)?),
+        JmapAuthConfig::Header(header) => {
+            Ok(local::App::local().run(|io| resolver.resolve(io, &header))?)
+        }
         JmapAuthConfig::Bearer { token } => {
-            let token = resolver.resolve(token)?;
+            let token = local::App::local().run(|io| resolver.resolve(io, &token))?;
             Ok(format!("Bearer {}", token.expose_secret()).into())
         }
         JmapAuthConfig::Basic { username, password } => {
-            let password = resolver.resolve(password)?;
+            let password = local::App::local().run(|io| resolver.resolve(io, &password))?;
             let creds = format!("{}:{}", username, password.expose_secret());
             let mut encoded = Vec::new();
             Base64Codec::default().encode_vec(creds.as_bytes(), &mut encoded);

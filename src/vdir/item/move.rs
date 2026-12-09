@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_vdir::client::VdirClient as _;
+use io_vdir::client::VdirRun;
 use pimalaya_cli::printer::Printer;
 
 use crate::{
@@ -33,7 +33,7 @@ impl VdirItemMoveCommand {
         let source = client.collection_path(&self.source)?;
         let target = client.collection_path(&self.target)?;
         check_item_absent(&mut client, &target, &self.target, &self.id, "move")?;
-        client.item_move(&source, &target, &self.id)?;
+        client.app.vdir_item_move(&source, &target, &self.id)?;
 
         printer.out(IdReceipt {
             id: self.id,

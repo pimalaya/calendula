@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, bail};
 use ical::component::IcalComponentKind;
 use io_msgraph::v1::{
-    client::{MsgraphClient as _, MsgraphClientError},
+    client::MsgraphRun,
     field::MsgraphField,
     rest::users::{
         calendars::{MsgraphCalendar, list::MsgraphCalendarListParams},
@@ -38,7 +38,7 @@ use io_msgraph::v1::{
             list::MsgraphEventListParams,
         },
     },
-    send::{MSGRAPH_API_BASE, MsgraphRequest},
+    send::{MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError},
 };
 use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
 use log::warn;
@@ -50,7 +50,7 @@ use pimalaya_cli::error::{CodedError, code_of};
 use crate::{
     config::MsgraphConfig,
     error::{self, ErrorCode},
-    msgraph::client::{MsgraphHost, connect, event_refusal},
+    msgraph::client::{MsgraphClient, connect, event_refusal},
     shared::{
         calendar::{Calendar, CalendarDiff},
         client::window,
@@ -67,7 +67,7 @@ const HORIZON_YEARS: i16 = 5;
 
 /// The shared-API glue over a connected Microsoft Graph client.
 pub struct MsgraphBackend {
-    client: MsgraphHost,
+    client: MsgraphClient,
 }
 
 impl MsgraphBackend {
@@ -87,7 +87,11 @@ impl MsgraphBackend {
             top: Some(100),
             ..Default::default()
         };
-        let mut page = self.client.calendar_list(&params)?.response;
+        let mut page = self
+            .client
+            .app
+            .msgraph_calendar_list(&mut self.client.session, &params)?
+            .response;
 
         let mut calendars = Vec::new();
         loop {
@@ -122,7 +126,11 @@ impl MsgraphBackend {
             name: MsgraphField::Set(name.to_owned()),
             ..Default::default()
         };
-        let created = match self.client.calendar_create(&calendar) {
+        let created = match self
+            .client
+            .app
+            .msgraph_calendar_create(&mut self.client.session, &calendar)
+        {
             Ok(created) => created.response,
             Err(err) if refusal_code(&err) == Some(ErrorCode::CalendarDuplicate) => {
                 return Err(error::existing_calendar(name, err));
@@ -151,7 +159,9 @@ impl MsgraphBackend {
                 name: MsgraphField::Set(name),
                 ..Default::default()
             };
-            self.client.calendar_update(id, &calendar)?;
+            self.client
+                .app
+                .msgraph_calendar_update(&mut self.client.session, id, &calendar)?;
         }
 
         Ok(())
@@ -160,7 +170,9 @@ impl MsgraphBackend {
     /// Deletes a calendar and every event it holds; Graph refuses the
     /// default calendar.
     pub fn delete_calendar(&mut self, id: &str) -> Result<()> {
-        self.client.calendar_delete(id)?;
+        self.client
+            .app
+            .msgraph_calendar_delete(&mut self.client.session, id)?;
         Ok(())
     }
 
@@ -190,7 +202,11 @@ impl MsgraphBackend {
             expand: Some(MSGRAPH_EVENT_STASH_EXPAND),
             ..Default::default()
         };
-        let mut page = self.client.event_list(Some(calendar_id), &params)?.response;
+        let mut page = self
+            .client
+            .app
+            .msgraph_event_list(&mut self.client.session, Some(calendar_id), &params)?
+            .response;
 
         let mut events = Vec::new();
         loop {
@@ -199,7 +215,11 @@ impl MsgraphBackend {
             let Some(next) = page.next_link else {
                 break;
             };
-            page = self.client.event_list_from_link(&next)?.response;
+            page = self
+                .client
+                .app
+                .msgraph_event_list_from_link(&mut self.client.session, &next)?
+                .response;
         }
 
         let mut events = unique(events)?;
@@ -300,11 +320,16 @@ impl MsgraphBackend {
 
         let created = self
             .client
-            .event_create(Some(calendar_id), &series.master)?
+            .app
+            .msgraph_event_create(&mut self.client.session, Some(calendar_id), &series.master)?
             .response;
 
         if let Err(err) = self.change_instances(&created.id, &series.instances) {
-            if let Err(undo) = self.client.event_delete(&created.id) {
+            if let Err(undo) = self
+                .client
+                .app
+                .msgraph_event_delete(&mut self.client.session, &created.id)
+            {
                 warn!("cannot delete the series `{}` again: {undo}", created.id);
             }
             return Err(err.context("Cannot create the occurrences of the series"));
@@ -350,7 +375,8 @@ impl MsgraphBackend {
         left_out(&series.left_out);
 
         self.client
-            .event_update(item_id, &series.master)
+            .app
+            .msgraph_event_update(&mut self.client.session, item_id, &series.master)
             .map_err(event_refusal)?;
 
         self.change_instances(item_id, &series.instances)
@@ -378,7 +404,14 @@ impl MsgraphBackend {
             let (start, end) = &change.window;
             let mut page = self
                 .client
-                .event_instance_list(master_id, start, end, &params)
+                .app
+                .msgraph_event_instance_list(
+                    &mut self.client.session,
+                    master_id,
+                    start,
+                    end,
+                    &params,
+                )
                 .map_err(event_refusal)?
                 .response;
 
@@ -390,7 +423,11 @@ impl MsgraphBackend {
                 let Some(next) = page.next_link else {
                     break None;
                 };
-                page = self.client.event_list_from_link(&next)?.response;
+                page = self
+                    .client
+                    .app
+                    .msgraph_event_list_from_link(&mut self.client.session, &next)?
+                    .response;
             };
 
             match (instance, &change.action) {
@@ -401,12 +438,14 @@ impl MsgraphBackend {
                 ),
                 (Some(instance), MsgraphEventInstanceAction::Delete) => {
                     self.client
-                        .event_delete(&instance.id)
+                        .app
+                        .msgraph_event_delete(&mut self.client.session, &instance.id)
                         .map_err(event_refusal)?;
                 }
                 (Some(instance), MsgraphEventInstanceAction::Update(patch)) => {
                     self.client
-                        .event_update(&instance.id, patch)
+                        .app
+                        .msgraph_event_update(&mut self.client.session, &instance.id, patch)
                         .map_err(event_refusal)?;
                 }
             }
@@ -431,7 +470,10 @@ impl MsgraphBackend {
         {
             return Err(changed(item_id));
         }
-        self.client.event_delete(item_id).map_err(event_refusal)?;
+        self.client
+            .app
+            .msgraph_event_delete(&mut self.client.session, item_id)
+            .map_err(event_refusal)?;
         Ok(())
     }
 
@@ -445,7 +487,7 @@ impl MsgraphBackend {
                 .path_segments_mut()
                 .map_err(|()| anyhow::anyhow!("Cannot build the Graph URL of `{item_id}`"))?;
             segments.pop_if_empty();
-            match self.client.context.user_id.as_str() {
+            match self.client.session.user_id.as_str() {
                 "me" => segments.push("me"),
                 user => segments.push("users").push(user),
             };
@@ -453,7 +495,7 @@ impl MsgraphBackend {
         }
         url.set_query(Some("$select=id"));
 
-        let request = MsgraphRequest::get(&self.client.context.http_auth, url);
+        let request = MsgraphRequest::get(&self.client.session.http_auth, url);
         match self.client.raw::<serde_json::Value>(request) {
             Ok(_) => Ok(()),
             Err(err) => {
@@ -472,7 +514,9 @@ impl MsgraphBackend {
     fn event(&mut self, id: &str) -> Result<MsgraphEvent> {
         let event = self
             .client
-            .event_get(
+            .app
+            .msgraph_event_get(
+                &mut self.client.session,
                 id,
                 Some(MSGRAPH_EVENT_ICAL_SELECT),
                 Some(MSGRAPH_EVENT_STASH_EXPAND),
@@ -518,7 +562,14 @@ impl MsgraphBackend {
         for (start, end) in windows {
             let mut page = self
                 .client
-                .event_instance_list(&event.id, &start, &end, &params)
+                .app
+                .msgraph_event_instance_list(
+                    &mut self.client.session,
+                    &event.id,
+                    &start,
+                    &end,
+                    &params,
+                )
                 .map_err(event_refusal)?
                 .response;
 
@@ -532,7 +583,11 @@ impl MsgraphBackend {
                 let Some(next) = page.next_link else {
                     break;
                 };
-                page = self.client.event_list_from_link(&next)?.response;
+                page = self
+                    .client
+                    .app
+                    .msgraph_event_list_from_link(&mut self.client.session, &next)?
+                    .response;
             }
         }
 
@@ -634,10 +689,7 @@ fn changed(item_id: &str) -> anyhow::Error {
 /// and `ErrorFolderExists`, Exchange keeping one calendar per name,
 /// `calendar-duplicate`.
 pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
-    let MsgraphClientError::Send(send) = cause.downcast_ref::<MsgraphClientError>()? else {
-        return None;
-    };
-    let err = send.api()?;
+    let err = cause.downcast_ref::<MsgraphSendError>()?.api()?;
 
     match (err.status, err.code.as_str()) {
         (_, "ErrorQuotaExceeded") | (507, _) => Some(ErrorCode::QuotaExceeded),
@@ -725,10 +777,7 @@ fn read_within(range: Option<&CalendarTimeRange>, today: Date) -> Result<(Date, 
 pub(crate) fn refusal(
     cause: &(dyn std::error::Error + 'static),
 ) -> Option<crate::shared::refusal::Refusal> {
-    let MsgraphClientError::Send(send) = cause.downcast_ref::<MsgraphClientError>()? else {
-        return None;
-    };
-    let err = send.api()?;
+    let err = cause.downcast_ref::<MsgraphSendError>()?.api()?;
 
     Some(crate::shared::refusal::Refusal {
         status: Some(err.status),
@@ -741,7 +790,7 @@ pub(crate) fn refusal(
 
 #[cfg(test)]
 mod tests {
-    use io_free::net::NetEndpoint;
+    use io_free::net::connect::NetEndpoint;
 
     use super::*;
     use crate::http_script::Script;
@@ -761,7 +810,7 @@ mod tests {
         let (script, written) = Script::new(pages.map(ok));
         let endpoints = script.endpoints();
         let mut backend = MsgraphBackend {
-            client: MsgraphHost::scripted_me(script, "made-up"),
+            client: MsgraphClient::scripted(script, "made-up"),
         };
 
         let err = backend.list_calendars().unwrap_err().to_string();
@@ -787,7 +836,7 @@ mod tests {
                       {"id":"B","name":"Other","hexColor":"#ff0000"}]}"##;
         let (script, _) = Script::new([ok(page)]);
         let mut backend = MsgraphBackend {
-            client: MsgraphHost::scripted_me(script, "made-up"),
+            client: MsgraphClient::scripted(script, "made-up"),
         };
 
         let calendars = backend.list_calendars().unwrap();
@@ -845,20 +894,20 @@ pub(crate) mod scripted {
         let (script, _) = Script::new(answers.iter().map(response).collect::<Vec<_>>());
 
         MsgraphBackend {
-            client: MsgraphHost::scripted_me(script, "made-up"),
+            client: MsgraphClient::scripted(script, "made-up"),
         }
     }
 
     impl MsgraphBackend {
         /// The host the backend runs over, for a protocol command.
-        pub(crate) fn into_client(self) -> MsgraphHost {
+        pub(crate) fn into_client(self) -> MsgraphClient {
             self.client
         }
     }
 
     /// The requests `backend` sent, one request line each.
     pub(crate) fn requests(backend: &mut MsgraphBackend) -> Vec<String> {
-        let written = backend.client.sent();
+        let written = backend.client.app.sent();
         let written = written.lock().unwrap().concat();
         String::from_utf8_lossy(&written)
             .lines()

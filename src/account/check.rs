@@ -183,8 +183,8 @@ fn check_account(account_config: &AccountConfig, backend: Backend) -> Vec<Backen
 /// The vdir home has to be a directory that exists: everything else is
 /// a per-collection concern a command reports on its own.
 ///
-/// The path arrives shell-expanded, `VdirConfig::root` doing it at
-/// deserialize.
+/// The path arrives shell-expanded, the loader expanding
+/// `VdirConfig::root`.
 #[cfg(feature = "vdir")]
 fn check_vdir(config: crate::config::VdirConfig) -> Result<()> {
     if !config.root.is_dir() {
@@ -234,17 +234,16 @@ fn check_caldav(config: crate::config::CaldavConfig, resolver: &mut SecretResolv
 /// then a PROPFIND Depth 0 on a pinned `home`.
 #[cfg(feature = "caldav")]
 fn check_caldav_client(
-    mut client: crate::caldav::client::CaldavHost,
+    mut client: crate::caldav::client::CaldavClient,
     config: &crate::config::CaldavConfig,
 ) -> Result<()> {
-    use io_free::io::Io;
-    use io_http::coroutine::Http;
+    use io_free::run::Run;
     use io_webdav::{
-        client::WebdavClient as _,
+        client::error::WebdavClientError,
         rfc4918::{RESOURCETYPE, WebdavMultistatus, propfind::webdav_propfind},
     };
 
-    use crate::caldav::client::{discover, unauthenticated};
+    use crate::caldav::client::{CaldavClient, discover, unauthenticated};
 
     let mut check = || -> Result<()> {
         discover(&mut client, config)?;
@@ -253,19 +252,23 @@ fn check_caldav_client(
             return Ok(());
         };
 
-        let base_url = client.context.base_url.clone();
-        let user_agent = client.context.user_agent.clone();
-        let http_auth = client.context.http_auth.clone();
-        let propfind = webdav_propfind::<WebdavMultistatus, _>(
-            Io::<Http>::new(),
-            &base_url,
-            http_auth.as_ref(),
-            &user_agent,
-            home.path(),
-            0,
-            &[RESOURCETYPE],
-        );
-        client.run(propfind)?;
+        let CaldavClient { app, session } = &mut client;
+        let propfind = app.run(|io| {
+            session.run(io, async |http, base_url, http_auth, user_agent| {
+                let props = &[RESOURCETYPE];
+                webdav_propfind::<WebdavMultistatus, _>(
+                    http,
+                    base_url,
+                    http_auth,
+                    user_agent,
+                    home.path(),
+                    0,
+                    props,
+                )
+                .await
+            })
+        });
+        propfind.map_err(WebdavClientError::from)?;
 
         Ok(())
     };
@@ -329,8 +332,8 @@ fn is_cleartext(server: &str) -> bool {
     feature = "gcal",
     feature = "msgraph"
 ))]
-fn trust(tls: &crate::config::TlsConfig) -> BackendCheckTls {
-    use crate::config::{RustlsCryptoConfig, TlsProviderConfig};
+fn trust(tls: &pimalaya_config::net::TlsConfig) -> BackendCheckTls {
+    use pimalaya_config::net::{RustlsCryptoConfig, TlsProviderConfig};
 
     let provider = tls.provider.as_ref().map(|provider| match provider {
         TlsProviderConfig::Rustls => "rustls",
@@ -515,17 +518,16 @@ mod msgraph_tests {
 
 #[cfg(all(test, feature = "caldav"))]
 mod caldav_tests {
-    use io_free::io::Io;
-    use io_http::coroutine::Http;
+    use io_free::run::Run;
     use io_webdav::{
-        client::{WebdavClient as _, WebdavContext},
+        client::WebdavSession,
         rfc4918::{RESOURCETYPE, WebdavMultistatus, propfind::webdav_propfind},
     };
     use pimalaya_config::secret::SecretResolver;
 
     use crate::{
         account::check::{BackendCheck, caldav_tls, check_caldav_client, checked},
-        caldav::client::{CaldavHost, build_auth, parse_server},
+        caldav::client::{CaldavClient, build_auth, parse_server},
         config::CaldavConfig,
         http_script::{self, Requests, Script},
     };
@@ -571,7 +573,7 @@ mod caldav_tests {
 
     /// The client the check opens on the route `config` names, over
     /// `script` rather than a connection.
-    fn client(config: &CaldavConfig, script: Script) -> CaldavHost {
+    fn client(config: &CaldavConfig, script: Script) -> CaldavClient {
         let http_auth = build_auth(&config.auth, &mut SecretResolver::new()).unwrap();
         let base = match (&config.home, &config.server) {
             (Some(home), _) => home.clone(),
@@ -579,7 +581,7 @@ mod caldav_tests {
             (None, None) => panic!("the block names no route"),
         };
 
-        CaldavHost::scripted(script, WebdavContext::new(base, http_auth))
+        CaldavClient::scripted(script, WebdavSession::new(base, http_auth))
     }
 
     /// The row of a check of `config`, its server answering `responses`
@@ -702,7 +704,7 @@ mod caldav_tests {
     /// its PROPFIND, gets the PROPFIND again on a fresh one, the check
     /// running it as every io-webdav request runs, and the check passes.
     ///
-    /// The connection is the one an earlier PROPFIND of the host kept: a
+    /// The connection is the one an earlier PROPFIND of the session kept: a
     /// request lost with a reused connection is sent again when its method
     /// is safe, as io-http's layer decides.
     #[test]
@@ -713,17 +715,24 @@ mod caldav_tests {
         let endpoints = script.endpoints();
         let mut client = client(&config, script);
 
-        let base_url = client.context.base_url.clone();
-        let earlier = webdav_propfind::<WebdavMultistatus, _>(
-            Io::<Http>::new(),
-            &base_url,
-            None,
-            "calendula",
-            "/calendars/alice/",
-            0,
-            &[RESOURCETYPE],
-        );
-        client.run(earlier).unwrap();
+        let CaldavClient { app, session } = &mut client;
+        let earlier = app.run(|io| {
+            session.run(io, async |http, base_url, _, _| {
+                let props = &[RESOURCETYPE];
+                let path = "/calendars/alice/";
+                webdav_propfind::<WebdavMultistatus, _>(
+                    http,
+                    base_url,
+                    None,
+                    "calendula",
+                    path,
+                    0,
+                    props,
+                )
+                .await
+            })
+        });
+        earlier.unwrap();
 
         let home = checked("caldav", check_caldav_client(client, &config));
         assert!(home.ok, "{home:?}");

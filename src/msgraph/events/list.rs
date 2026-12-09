@@ -4,9 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_msgraph::v1::{
-    client::MsgraphClient as _, rest::users::events::list::MsgraphEventListParams,
-};
+use io_msgraph::v1::{client::MsgraphRun, rest::users::events::list::MsgraphEventListParams};
 use pimalaya_cli::{clap::args::PageTokenArg, printer::Printer};
 
 use crate::msgraph::{
@@ -52,7 +50,9 @@ pub struct MsgraphEventListCommand {
 impl MsgraphEventListCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: MsgraphClient) -> Result<()> {
         let page = match &self.page_token.token {
-            Some(link) => client.event_list_from_link(link)?,
+            Some(link) => client
+                .app
+                .msgraph_event_list_from_link(&mut client.session, link)?,
             None => {
                 let params = MsgraphEventListParams {
                     top: self.top,
@@ -62,7 +62,8 @@ impl MsgraphEventListCommand {
                 };
 
                 client
-                    .event_list(self.calendar.as_deref(), &params)
+                    .app
+                    .msgraph_event_list(&mut client.session, self.calendar.as_deref(), &params)
                     .map_err(calendar_refusal)?
             }
         }

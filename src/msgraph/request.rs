@@ -5,10 +5,7 @@
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use io_msgraph::v1::{
-    client::MsgraphClient as _,
-    send::{MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendOutput},
-};
+use io_msgraph::v1::send::{MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendOutput};
 use pimalaya_cli::printer::Printer;
 use serde_json::Value;
 use url::Url;
@@ -39,7 +36,7 @@ pub struct MsgraphRequestCommand {
 impl MsgraphRequestCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: MsgraphClient) -> Result<()> {
         let url = resolve_url(&self.path)?;
-        let auth = client.http_auth().clone();
+        let auth = client.session.http_auth.clone();
 
         let request = match self.method.to_ascii_uppercase().as_str() {
             "GET" => MsgraphRequest::get(&auth, url),

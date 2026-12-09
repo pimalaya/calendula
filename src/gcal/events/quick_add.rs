@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_gcal::v3::client::GcalClient as _;
+use io_gcal::v3::client::GcalRun;
 use pimalaya_cli::printer::Printer;
 
 use crate::{gcal::client::GcalClient, shared::receipt::IdReceipt};
@@ -34,7 +34,10 @@ impl GcalQuickAddCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: GcalClient) -> Result<()> {
         let calendar_id = client.account.calendar_id(self.calendar_id)?;
 
-        let created = client.event_quick_add(&calendar_id, &self.text, None)?;
+        let created =
+            client
+                .app
+                .gcal_event_quick_add(&mut client.session, &calendar_id, &self.text, None)?;
         let id = created.id.unwrap_or_default();
 
         printer.out(IdReceipt {

@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_gcal::v3::client::GcalClient as _;
+use io_gcal::v3::client::GcalRun;
 use pimalaya_cli::printer::Printer;
 
 use crate::{gcal::client::GcalClient, shared::receipt::IdReceipt};
@@ -40,7 +40,13 @@ impl GcalMoveCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: GcalClient) -> Result<()> {
         let calendar_id = client.account.calendar_id(self.calendar_id)?;
 
-        client.event_move(&calendar_id, &self.event_id, &self.destination, None)?;
+        client.app.gcal_event_move(
+            &mut client.session,
+            &calendar_id,
+            &self.event_id,
+            &self.destination,
+            None,
+        )?;
 
         printer.out(IdReceipt {
             id: self.event_id,

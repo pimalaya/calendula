@@ -130,7 +130,7 @@ mod tests {
     use super::{CaldavItemEntriesOutput, EntryRow, summary};
     use crate::{
         caldav::{
-            client::{CaldavClient, CaldavHost},
+            client::CaldavClient,
             report::{multiget::CaldavReportMultigetCommand, query::CaldavReportQueryCommand},
         },
         error::ItemError,
@@ -152,8 +152,7 @@ mod tests {
         let (script, _) = Script::new([http_script::response(207, "application/xml", body)]);
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/dav/").unwrap();
-        let inner = CaldavHost::from_parts(script, base, Some(home));
-        CaldavClient::new(inner)
+        CaldavClient::from_parts(script, base, Some(home))
     }
 
     /// The JSON a command printed and the exit status it ends with: 0, or

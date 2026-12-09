@@ -93,7 +93,7 @@ Every network backend block SHALL take a `tls` table spelled as pimalaya-config'
 - THEN that backend runs native-tls trusting `/dav.pem` and presenting the account's client certificate, and every other network backend of the account native-tls trusting `/ca.pem`
 
 ### Requirement: A proxy is set per account and per backend
-An account's `proxy` SHALL apply to every network backend of that account (CalDAV, JMAP, Google Calendar, Microsoft Graph) whose own block names no `proxy`, and a backend's own `proxy` SHALL win over it. With neither, the connection SHALL read the first variable set among `all_proxy`, `ALL_PROXY`, `https_proxy` and `HTTPS_PROXY`, an empty one counting as unset, honouring `no_proxy`; a first variable whose value is no proxy URL SHALL fail the connection, naming the variable and never its credentials, rather than fall through to the next variable or to a direct connection.
+An account's `proxy` SHALL apply to every network backend of that account (CalDAV, JMAP, Google Calendar, Microsoft Graph) whose own block names no `proxy`, and a backend's own `proxy` SHALL win over it. With neither, the connection SHALL read the first variable set among `https_proxy`, `HTTPS_PROXY`, `all_proxy` and `ALL_PROXY` for an HTTPS target (a TLS endpoint offering an HTTP ALPN identifier), among `all_proxy` and `ALL_PROXY` alone for any other, an empty one counting as unset, honouring `no_proxy` and `NO_PROXY`, a loopback target always direct; a first variable whose value is no proxy URL SHALL fail the connection, naming the variable and never its credentials, rather than fall through to the next variable or to a direct connection.
 
 `proxy.url` SHALL take `socks5://`, `socks5h://` or `http://`. An `https://` URL SHALL be refused, in `proxy.url` and in the environment alike, saying that TLS to the proxy is not supported: taking it as plain HTTP would send credentials believed encrypted in clear. A port the URL names SHALL be the port reached. The user info of the URL SHALL be percent-decoded before it authenticates, and credentials that could never authenticate (a SOCKS5 username or password outside 1 to 255 bytes, a missing password included; an HTTP username holding a colon) SHALL fail. `proxy.username` and `proxy.password` SHALL override the URL's user info, the password being a secret like any credential; a password without a username SHALL be rejected.
 
@@ -115,6 +115,8 @@ A backend accepting exactly one kind SHALL still nest, as a struct rather than a
 ### Requirement: A CalDAV server may ask for no credentials
 `caldav.auth` SHALL carry a credential-less variant alongside Basic and Bearer, spelled `auth = "none"`, which emits no `Authorization` header, and SHALL be optional, a block naming none reading as `auth = "none"`: a server asking for no credential (Radicale with `auth = none`, a server behind a VPN or an authenticating reverse proxy) needs no key for it, as cardamum and carillon read their DAV blocks.
 
+A Basic `username` holding a colon, which the `user:password` pair cannot carry (RFC 7617 §2), SHALL be refused before anything connects, "Cannot authenticate to CalDAV with Basic" above io-http's reason.
+
 A server answering a request 401 to a block sending no credential SHALL fail with a message saying so, "CalDAV server answered 401: it asks for credentials, and the account configures no `auth`", above io-webdav's `WebDAV server returned HTTP 401`, on every command reaching CalDAV (the unified ones, the `caldav` namespace and `account check`), its code unchanged (`null`). A block naming a credential the server refuses fails as before, without the sentence.
 
 #### Scenario: A block with no auth
@@ -134,9 +136,9 @@ An account MAY carry a `jmap` block with `server`, `tls`, `alpn`, `proxy` and `a
 The Calendar API lives at one fixed base URL, so the `gcal` block SHALL name no server and offer no discovery route: a bearer token and a TLS profile are the whole block.
 
 ### Requirement: Paths are shell-expanded
-Every configured filesystem path SHALL be shell-expanded by the deserializer that reads it, so `~` and environment variables both work and no call site can forget. A path used raw would resolve against the working directory, which for a store root silently creates an empty one.
+Every configured filesystem path SHALL be shell-expanded by the loader as the configuration is read, pimalaya-config's `shell::expanded` marking the field and the loader reading the variables it names through `EnvGet`, so `~` and environment variables both work and no call site can forget. A field read any other way stays as written. A path used raw would resolve against the working directory, which for a store root silently creates an empty one.
 
-`vdir.root`, `pimdir.root`, `tls.cert`, `tls.client.cert` and `tls.client.key` are the paths concerned; the optional one goes through a local deserializer until pimalaya-config ships an optional variant of its own.
+`vdir.root`, `pimdir.root`, `tls.cert`, `tls.client.cert` and `tls.client.key` are the paths concerned, the `tls` table being pimalaya-config's own; a CalDAV or JMAP Basic `username` is expanded the same way.
 
 ### Requirement: The vdir home is `vdir.root`
 An account's `vdir` block SHALL name the vdir home, the directory holding one calendar per immediate subdirectory, in `root`, its `~` and environment variables expanded as it is read ("Paths are shell-expanded"), as `pimdir.root` names a store. `vdir.home-dir`, the key 0.2 read, SHALL fail as an unknown field. A build without `vdir` loads the block unread.

@@ -6,7 +6,7 @@ use std::fmt;
 
 use anyhow::Result;
 use clap::Parser;
-use io_vdir::{client::VdirClient as _, item::VdirItem};
+use io_vdir::{client::VdirRun, item::VdirItem};
 use pimalaya_cli::{columns::Columns, printer::Printer, sanitize};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -28,7 +28,7 @@ pub struct VdirItemListCommand {
 impl VdirItemListCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: VdirClient) -> Result<()> {
         let path = client.collection_path(&self.collection)?;
-        let items = client.item_list_read(&path)?;
+        let items = client.app.vdir_item_list_read(&path)?;
 
         let output = VdirItemListOutput {
             rows: items.into_iter().filter_map(ItemRow::from_item).collect(),

@@ -13,6 +13,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Changed
 
 - Changed the minimum Rust version to 1.92.
+- Changed every coroutine to run on io-free catalogues of io-free-hosts' modules, pimalaya-stream and io-proxy gone: the configuration loads and the secret commands run on the local one, each network backend on a remote one of its own, through the libraries' extension traits rather than their clients.
+- Changed the `tls` and `proxy` tables to pimalaya-config's shared ones, read as before: the same keys, an unknown one refused by serde alone.
+- Changed a connection taking its proxy from the environment to read, for an HTTPS target, `https_proxy` and `HTTPS_PROXY` before `all_proxy` and `ALL_PROXY`, and for a plain `http` target `all_proxy` and `ALL_PROXY` alone, as io-free-hosts' net module decides for the whole family: Calendula read `all_proxy` first and `https_proxy` for any target.
+- Changed a CalDAV `auth.basic.username` holding a colon, which the `user:password` pair of Basic cannot carry, to be refused before connecting.
 - Changed every network backend (CalDAV, JMAP, Google Calendar, Microsoft Graph) to wait one minute at most for the connect, the TLS handshake, each read and each write, each socket operation its own budget. A read already waited a minute; a connect or a write slower than that now fails.
 - Changed CalDAV, JMAP, Google Calendar and Microsoft Graph to send a read (`GET`, `PROPFIND`, `REPORT`) again once, on a new connection, when the reused connection it went out on closed before any answer. A write (`PUT`, `DELETE`, `PROPPATCH`, `MKCALENDAR`, `POST`, `PATCH`) is never sent twice, its first attempt possibly landed: it fails with the network error, where CalDAV sent it again. A request lost on the new connection it opened is not sent again either, so `account check` on a pinned CalDAV `home` whose server drops that first connection now fails its row.
 - Changed JMAP to send each request to the origin the session names for it (`apiUrl`, `uploadUrl`, `downloadUrl`, RFC 8620 section 2), keeping one connection per origin, and to refuse a session read over `https` naming another scheme.
@@ -21,7 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Changed the errors of the backend libraries to read as their chain, one level per message, the causes in `sources`, and a vdir filesystem failure to read `Vdir filesystem request on <path> failed`, its cause in io-free's words (`Permission denied on path` for `Permission denied (os error 13)`). Codes and exit statuses are unchanged.
 - Changed the ALPN identifiers of each HTTP backend to be offered under native-tls too, where only rustls offered them.
 - Changed the vdir backend to flush each file it writes and its directory before reporting the write done, staging it on a temporary file named at random that is never replaced.
-- Changed the `rustls-ring`, `rustls-aws` and `native-tls` features to enable pimalaya-stream's alone, the io-* crates declaring no TLS feature any more.
+- Changed the `rustls-ring`, `rustls-aws`, `native-tls` and `vendored` features to enable io-free-hosts' alone, the io-* crates declaring no TLS feature any more.
 
 ### Fixed
 
@@ -31,7 +35,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Security
 
 - Fixed a proxy named `https://`, in `proxy.url` or in a proxy environment variable, being reached as a plain HTTP proxy, its `Proxy-Authorization` sent in clear: Calendula speaks no TLS to a proxy, so such a URL is now refused. A proxy speaking plain HTTP is named `http://`.
-- Fixed a connection taking its proxy from the environment skipping a first proxy variable (`all_proxy` before `https_proxy`, lowercase before uppercase) that is not a proxy URL, going on to the next variable and finally connecting directly: the connection now fails naming the variable.
+- Fixed a connection taking its proxy from the environment skipping a first proxy variable (`https_proxy` before `all_proxy` for an HTTPS target, lowercase before uppercase) that is not a proxy URL, going on to the next variable and finally connecting directly: the connection now fails naming the variable.
 - Fixed proxy credentials that could never authenticate being sent anyway, a SOCKS5 username without a password sending an empty password: they are now refused before connecting.
 
 ## [1.0.0] - 2026-11-26

@@ -6,7 +6,7 @@
 use anyhow::Result;
 use clap::Parser;
 use io_gcal::v3::{
-    client::GcalClient as _,
+    client::GcalRun,
     rest::acl::{GcalAclRule, GcalAclScope, GcalAclScopeType},
 };
 use pimalaya_cli::{
@@ -68,7 +68,13 @@ impl GcalAclUpdateCommand {
             ..Default::default()
         };
 
-        client.acl_rule_update(&calendar_id, &self.rule_id, &rule, Some(self.notify))?;
+        client.app.gcal_acl_rule_update(
+            &mut client.session,
+            &calendar_id,
+            &self.rule_id,
+            &rule,
+            Some(self.notify),
+        )?;
 
         printer.out(IdReceipt {
             id: self.rule_id,

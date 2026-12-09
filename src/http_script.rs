@@ -2,7 +2,7 @@
 //!
 //! A network answering each request with the next scripted response, for
 //! the tests running the CalDAV, JMAP, Google and Graph backends through
-//! calendula's HTTP host and io-http's real layer, without a network.
+//! calendula's net module and io-http's real layer, without a network.
 
 use std::{
     collections::VecDeque,
@@ -11,8 +11,13 @@ use std::{
 
 use io_free::{
     buffer::HostBuffers,
-    net::{Handle, Net, NetEndpoint, NetError, NetOutput, NetYield},
+    net::{
+        Handle, NetClose, NetError, NetIo, NetWrite, NetYield,
+        connect::{NetConnect, NetEndpoint},
+        tls::NetTlsUpgrade,
+    },
     pump::Answer,
+    vocab::Yields,
 };
 
 /// The requests a [`Script`] received, each as written.
@@ -59,6 +64,7 @@ impl Script {
 
     /// The endpoints the script was asked to connect to, in order, a
     /// refused one included.
+    #[cfg(any(feature = "caldav", feature = "msgraph"))]
     pub fn endpoints(&self) -> Endpoints {
         self.endpoints.clone()
     }
@@ -67,7 +73,11 @@ impl Script {
     ///
     /// A read takes what is left of the response to the last request, the
     /// end of the stream once none is.
-    pub fn answer<B: HostBuffers>(&mut self, ask: NetYield, mut answer: Answer<'_, Net, B>) {
+    pub fn answer<V, B>(&mut self, ask: NetYield, mut answer: Answer<'_, V, B>)
+    where
+        V: NetIo,
+        B: HostBuffers,
+    {
         match ask {
             NetYield::Connect(to) => {
                 let mut endpoints = self.endpoints.lock().unwrap();
@@ -76,14 +86,15 @@ impl Script {
 
                 if self.once && connects > 0 {
                     let err = std::io::Error::other("Connected twice");
-                    let err = NetError::Failed(Arc::new(err));
-                    answer.reply(NetOutput::Connect(Err(err)));
+                    answer.fail::<NetConnect>(NetError::failed(err));
                 } else {
-                    answer.reply(NetOutput::Connect(Ok(Handle(connects))));
+                    answer.reply(<V as Yields<NetConnect>>::reply(Ok(Handle(connects))));
                 }
             }
-            NetYield::TlsUpgrade(_) => answer.reply(NetOutput::TlsUpgrade(Ok(()))),
-            NetYield::Write((_, bytes)) => {
+            NetYield::TlsUpgrade(_) => {
+                answer.reply(<V as Yields<NetTlsUpgrade>>::reply(Ok(())));
+            }
+            NetYield::Write(params) => {
                 let mut requests = self.requests.lock().unwrap();
 
                 if self.answered {
@@ -91,14 +102,19 @@ impl Script {
                     self.answered = false;
                 }
 
-                requests.last_mut().unwrap().extend_from_slice(&bytes);
-                answer.reply(NetOutput::Write(Ok(())));
+                requests
+                    .last_mut()
+                    .unwrap()
+                    .extend_from_slice(&params.bytes);
+                answer.reply(<V as Yields<NetWrite>>::reply(Ok(())));
             }
             NetYield::Close(handle) => {
                 answer.buffers().remove(handle);
-                answer.reply(NetOutput::Close(Ok(())));
+                answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
             }
-            NetYield::Read((handle, _)) => {
+            NetYield::Read(params) => {
+                let handle = params.handle;
+
                 if !self.answered {
                     let response = self.responses.pop_front().unwrap_or_default();
                     self.response = response.into();
@@ -121,6 +137,7 @@ impl Script {
                     answer.buffers().filled(handle, n);
                 }
             }
+            _ => panic!("Unscripted network request"),
         }
     }
 }

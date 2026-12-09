@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_gcal::v3::client::GcalClient as _;
+use io_gcal::v3::client::GcalRun;
 use pimalaya_cli::printer::Printer;
 
 use crate::{gcal::client::GcalClient, shared::receipt::IdReceipt};
@@ -27,7 +27,9 @@ pub struct GcalAclDeleteCommand {
 impl GcalAclDeleteCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: GcalClient) -> Result<()> {
         let calendar_id = client.account.calendar_id(self.calendar_id)?;
-        client.acl_rule_delete(&calendar_id, &self.rule_id)?;
+        client
+            .app
+            .gcal_acl_rule_delete(&mut client.session, &calendar_id, &self.rule_id)?;
 
         printer.out(IdReceipt {
             id: self.rule_id,

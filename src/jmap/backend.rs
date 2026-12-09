@@ -41,7 +41,7 @@ use io_jmap::{
             set::{JmapCalendarEventSetArgs, JmapCalendarEventSetItemError},
         },
     },
-    client::JmapClient as _,
+    client::JmapRun,
 };
 use log::warn;
 use pimalaya_cli::error::{CodedError, with_code};
@@ -51,7 +51,7 @@ use crate::{
     config::JmapConfig,
     error::{self, ErrorCode},
     jmap::{
-        client::{JmapHost, connect},
+        client::{JmapClient, connect},
         error::{JmapSetError, set_error},
         project,
     },
@@ -66,7 +66,7 @@ const CREATE_ID: &str = "c0";
 
 /// The shared-API glue over a JMAP client with an open session.
 pub struct JmapBackend {
-    client: JmapHost,
+    client: JmapClient,
 }
 
 impl JmapBackend {
@@ -80,7 +80,10 @@ impl JmapBackend {
 
     /// Lists the account's calendars.
     pub fn list_calendars(&mut self) -> Result<Vec<Calendar>> {
-        let out = self.client.calendar_get(Default::default())?;
+        let out = self
+            .client
+            .app
+            .jmap_calendar_get(&mut self.client.state, Default::default())?;
         Ok(out.calendars.into_iter().map(calendar_from).collect())
     }
 
@@ -108,7 +111,10 @@ impl JmapBackend {
             create: Some(BTreeMap::from([(CREATE_ID.to_owned(), calendar)])),
             ..Default::default()
         };
-        let mut out = self.client.calendar_set(args)?;
+        let mut out = self
+            .client
+            .app
+            .jmap_calendar_set(&mut self.client.state, args)?;
 
         if let Some(err) = out.not_created.remove(CREATE_ID) {
             return Err(set_error("JMAP Calendar create rejected", &err));
@@ -130,7 +136,7 @@ impl JmapBackend {
     /// Whether the account may create calendars, as its calendars
     /// capability states, `None` when it states nothing.
     fn may_create_calendar(&self) -> Option<bool> {
-        let session = self.client.session()?;
+        let session = self.client.state.session.as_ref()?;
         let account = session.account_for(JMAP_CALENDARS_CAPABILITY).ok()?;
         let capabilities = &session.accounts.get(account)?.account_capabilities;
         let calendars = capabilities.get(JMAP_CALENDARS_CAPABILITY)?;
@@ -154,7 +160,10 @@ impl JmapBackend {
             update: Some(BTreeMap::from([(id.to_owned(), update)])),
             ..Default::default()
         };
-        let mut out = self.client.calendar_set(args)?;
+        let mut out = self
+            .client
+            .app
+            .jmap_calendar_set(&mut self.client.state, args)?;
 
         match out.not_updated.remove(id) {
             Some(err) => Err(set_error("JMAP Calendar update rejected", &err)),
@@ -170,7 +179,10 @@ impl JmapBackend {
             on_destroy_remove_events: Some(true),
             ..Default::default()
         };
-        let mut out = self.client.calendar_set(args)?;
+        let mut out = self
+            .client
+            .app
+            .jmap_calendar_set(&mut self.client.state, args)?;
 
         match out.not_destroyed.remove(id) {
             Some(err) => Err(set_error("JMAP Calendar destroy rejected", &err)),
@@ -263,7 +275,10 @@ impl JmapBackend {
                 limit: limit.map(|limit| limit as u64),
                 ..Default::default()
             };
-            let out = self.client.calendar_event_query(opts)?;
+            let out = self
+                .client
+                .app
+                .jmap_calendar_event_query(&mut self.client.state, opts)?;
             let answered = out.events.len() + out.not_found.len();
             events.extend(out.events);
 
@@ -284,7 +299,10 @@ impl JmapBackend {
             ids: Some(vec![id.to_owned()]),
             ..Default::default()
         };
-        let out = self.client.calendar_get(opts)?;
+        let out = self
+            .client
+            .app
+            .jmap_calendar_get(&mut self.client.state, opts)?;
 
         Ok(out
             .calendars
@@ -320,7 +338,10 @@ impl JmapBackend {
             properties,
             ..Default::default()
         };
-        let out = self.client.calendar_event_get(opts)?;
+        let out = self
+            .client
+            .app
+            .jmap_calendar_event_get(&mut self.client.state, opts)?;
 
         let missing = || {
             error::event_not_found(format!(
@@ -347,7 +368,10 @@ impl JmapBackend {
             create: Some(BTreeMap::from([(CREATE_ID.to_owned(), event)])),
             ..Default::default()
         };
-        let mut out = self.client.calendar_event_set(args(event.clone()))?;
+        let mut out = self
+            .client
+            .app
+            .jmap_calendar_event_set(&mut self.client.state, args(event.clone()))?;
 
         if let Some(err) = out.not_created.remove(CREATE_ID) {
             if !project::names_hatches_only(err.properties()) {
@@ -355,7 +379,10 @@ impl JmapBackend {
             }
 
             warn_hatch(&project::strip_hatches(&mut event.event));
-            out = self.client.calendar_event_set(args(event))?;
+            out = self
+                .client
+                .app
+                .jmap_calendar_event_set(&mut self.client.state, args(event))?;
 
             if let Some(err) = out.not_created.remove(CREATE_ID) {
                 return Err(set_error("JMAP CalendarEvent create rejected", &err));
@@ -397,7 +424,10 @@ impl JmapBackend {
             update: Some(BTreeMap::from([(item_id.to_owned(), patch)])),
             ..Default::default()
         };
-        let mut out = self.client.calendar_event_set(args(patch.clone()))?;
+        let mut out = self
+            .client
+            .app
+            .jmap_calendar_event_set(&mut self.client.state, args(patch.clone()))?;
 
         if let Some(err) = out.not_updated.remove(item_id) {
             if !project::names_hatches_only(err.properties()) {
@@ -410,7 +440,10 @@ impl JmapBackend {
                 return Ok(());
             }
 
-            out = self.client.calendar_event_set(args(patch))?;
+            out = self
+                .client
+                .app
+                .jmap_calendar_event_set(&mut self.client.state, args(patch))?;
 
             if let Some(err) = out.not_updated.remove(item_id) {
                 return Err(item_refusal("update", calendar_id, item_id, &err));
@@ -449,7 +482,10 @@ impl JmapBackend {
             destroy: Some(vec![item_id.to_owned()]),
             ..Default::default()
         };
-        let mut out = self.client.calendar_event_set(args)?;
+        let mut out = self
+            .client
+            .app
+            .jmap_calendar_event_set(&mut self.client.state, args)?;
 
         if let Some(err) = out.not_destroyed.remove(item_id) {
             return Err(item_refusal("destroy", calendar_id, item_id, &err));
@@ -586,7 +622,7 @@ mod tests {
             .map(|body| response(200, "application/json", body));
         let (script, requests) = Script::new(responses);
         let auth = SecretString::from("Bearer token");
-        let client = JmapHost::from_parts(script, auth, session);
+        let client = JmapClient::from_parts(script, auth, session);
 
         (JmapBackend { client }, requests)
     }
@@ -1027,9 +1063,9 @@ mod tests {
         for (status, expected) in cases {
             let (mut backend, _) = scripted(&[]);
             let (script, _) = Script::new([response(status, "text/plain", "refused")]);
-            let session = backend.client.context.session.clone().unwrap();
+            let session = backend.client.state.session.clone().unwrap();
             let auth = SecretString::from("Bearer token");
-            backend.client = JmapHost::from_parts(script, auth, (*session).clone());
+            backend.client = JmapClient::from_parts(script, auth, (*session).clone());
 
             let err = backend.list_calendars().unwrap_err();
             assert_eq!(error::code(&err), expected, "{status}: {err:#}");

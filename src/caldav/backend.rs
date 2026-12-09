@@ -1,6 +1,6 @@
 //! # CalDAV backend
 //!
-//! The shared-API adapter over calendula's CalDAV host ([`CaldavHost`]),
+//! The shared-API adapter over calendula's CalDAV client ([`CaldavClient`]),
 //! whose calendar home-set is already resolved. It projects RFC 4791
 //! calendars and calendar object resources onto the shared types.
 //!
@@ -19,7 +19,7 @@ use ical::{
     tree::cst::IcalCst,
 };
 use io_webdav::{
-    client::{WebdavClient as _, WebdavClientError},
+    client::{WebdavRun, error::WebdavClientError},
     rfc4791::{
         calendar::{CaldavCalendar, CaldavCalendarPatch},
         item::CaldavItemEntry,
@@ -30,7 +30,7 @@ use log::warn;
 use pimalaya_config::secret::SecretResolver;
 
 use crate::{
-    caldav::client::{CaldavHost, connect, item_refusal, refused, rejects_item, row_code},
+    caldav::client::{CaldavClient, connect, item_refusal, refused, rejects_item, row_code},
     config::CaldavConfig,
     error::{ErrorCode, ItemError, calendar_not_found, existing_calendar, recoded},
     shared::{
@@ -43,7 +43,7 @@ use crate::{
 
 /// The shared-API glue over a connected CalDAV client.
 pub struct CaldavBackend {
-    client: CaldavHost,
+    client: CaldavClient,
 }
 
 impl CaldavBackend {
@@ -60,7 +60,10 @@ impl CaldavBackend {
 
     /// Lists every calendar collection under the calendar home-set.
     pub fn list_calendars(&mut self) -> Result<Vec<Calendar>> {
-        let calendars = self.client.calendar_list()?;
+        let calendars = self
+            .client
+            .app
+            .caldav_calendar_list(&mut self.client.session)?;
         Ok(calendars.into_iter().map(calendar_from).collect())
     }
 
@@ -86,7 +89,11 @@ impl CaldavBackend {
             ..Default::default()
         };
 
-        if let Err(err) = self.client.calendar_create(&calendar) {
+        if let Err(err) = self
+            .client
+            .app
+            .caldav_calendar_create(&mut self.client.session, &calendar)
+        {
             return Err(self.mkcalendar_refusal(err, &id));
         }
 
@@ -126,9 +133,12 @@ impl CaldavBackend {
                 ..Default::default()
             };
 
-            self.client.calendar_update(&colour).with_context(|| {
-                format!("Write the colour of calendar `{id}`, nothing else written")
-            })?;
+            self.client
+                .app
+                .caldav_calendar_update(&mut self.client.session, &colour)
+                .with_context(|| {
+                    format!("Write the colour of calendar `{id}`, nothing else written")
+                })?;
         }
 
         let rest = CaldavCalendarPatch {
@@ -139,7 +149,9 @@ impl CaldavBackend {
         };
 
         if rest.display_name.is_some() || rest.description.is_some() {
-            self.client.calendar_update(&rest)?;
+            self.client
+                .app
+                .caldav_calendar_update(&mut self.client.session, &rest)?;
         }
 
         Ok(())
@@ -174,8 +186,11 @@ impl CaldavBackend {
     /// listed `My Cal` and the served `My%20Cal` name one calendar, and a
     /// segment kept as served (`a%2Fb`) is never found as `a/b`.
     fn listed(&mut self, id: &str) -> Result<Option<CaldavCalendar>, WebdavClientError> {
-        let listed = self.client.calendar_list()?;
-        let home = self.client.context.calendar_home_set.as_ref();
+        let listed = self
+            .client
+            .app
+            .caldav_calendar_list(&mut self.client.session)?;
+        let home = self.client.session.calendar_home_set.as_ref();
         let home = home.ok_or(WebdavClientError::MissingCalendarHomeSet)?;
         let path = collection_path(home.path(), id);
 
@@ -186,7 +201,9 @@ impl CaldavBackend {
 
     /// Deletes a calendar collection and everything inside it.
     pub fn delete_calendar(&mut self, id: &str) -> Result<()> {
-        self.client.calendar_delete(id)?;
+        self.client
+            .app
+            .caldav_calendar_delete(&mut self.client.session, id)?;
         Ok(())
     }
 
@@ -209,7 +226,11 @@ impl CaldavBackend {
             return self.list_places(calendar_id, &query, take);
         }
 
-        let listed = self.client.item_list(calendar_id, &comp_filter(&query))?;
+        let listed = self.client.app.caldav_item_list(
+            &mut self.client.session,
+            calendar_id,
+            &comp_filter(&query),
+        )?;
 
         let items = listed
             .items
@@ -244,7 +265,11 @@ impl CaldavBackend {
         query: &CalendarItemQuery<'_>,
         take: usize,
     ) -> Result<CalendarItemList> {
-        let listed = self.client.item_enum(calendar_id, &comp_filter(query))?;
+        let listed = self.client.app.caldav_item_enum(
+            &mut self.client.session,
+            calendar_id,
+            &comp_filter(query),
+        )?;
         let refs = listed.refs.into_iter().skip(query.skip).take(take);
         let places: Vec<String> = refs.map(|reference| reference.id).collect();
 
@@ -262,7 +287,10 @@ impl CaldavBackend {
         }
 
         let ids: Vec<&str> = places.iter().map(String::as_str).collect();
-        let fetched = self.client.item_multiget(calendar_id, &ids)?;
+        let fetched =
+            self.client
+                .app
+                .caldav_item_multiget(&mut self.client.session, calendar_id, &ids)?;
 
         let mut items: Vec<CalendarItem> = fetched
             .items
@@ -302,7 +330,8 @@ impl CaldavBackend {
     pub fn get_item(&mut self, calendar_id: &str, item_id: &str) -> Result<CalendarItem> {
         let body = self
             .client
-            .item_read(calendar_id, item_id)
+            .app
+            .caldav_item_read(&mut self.client.session, calendar_id, item_id)
             .map_err(|err| match err {
                 WebdavClientError::Send(WebdavSendError::HttpStatus { status: 400, .. }) => {
                     recoded(ErrorCode::EventNotFound, err)
@@ -330,7 +359,12 @@ impl CaldavBackend {
     pub fn create_item(&mut self, calendar_id: &str, contents: Vec<u8>) -> Result<String> {
         let id = format!("{}.ics", new_resource_name(&contents));
 
-        match self.client.item_create(calendar_id, &id, contents) {
+        match self.client.app.caldav_item_create(
+            &mut self.client.session,
+            calendar_id,
+            &id,
+            contents,
+        ) {
             Ok(created) => Ok(created.id),
             Err(err @ WebdavClientError::Send(WebdavSendError::HttpStatus { status: 412, .. })) => {
                 Err(recoded(ErrorCode::ItemDuplicate, err).context(format!(
@@ -356,7 +390,14 @@ impl CaldavBackend {
         };
 
         self.client
-            .item_update(calendar_id, item_id, contents, Some(if_match))
+            .app
+            .caldav_item_update(
+                &mut self.client.session,
+                calendar_id,
+                item_id,
+                contents,
+                Some(if_match),
+            )
             .map_err(update_error)?;
         Ok(())
     }
@@ -371,37 +412,49 @@ impl CaldavBackend {
         item_id: &str,
         contents: Vec<u8>,
     ) -> Result<()> {
-        let refused =
-            match self
-                .client
-                .item_update(calendar_id, item_id, contents.clone(), Some("*"))
-            {
-                Ok(_) => return Ok(()),
-                Err(
-                    err @ WebdavClientError::Send(WebdavSendError::HttpStatus {
-                        status: 412, ..
-                    }),
-                ) => err,
-                Err(err) => return Err(update_error(err)),
-            };
-
-        let etag = match self.client.item_read(calendar_id, item_id) {
-            Ok(body) => match body.etag {
-                Some(etag) => etag,
-                None => return Err(update_error(refused)),
-            },
-            Err(WebdavClientError::Send(WebdavSendError::HttpStatus {
-                status: 400 | 404 | 410,
-                ..
-            })) => {
-                return Err(recoded(ErrorCode::EventNotFound, refused)
-                    .context(format!("Item `{item_id}` not found in `{calendar_id}`")));
+        let refused = match self.client.app.caldav_item_update(
+            &mut self.client.session,
+            calendar_id,
+            item_id,
+            contents.clone(),
+            Some("*"),
+        ) {
+            Ok(_) => return Ok(()),
+            Err(err @ WebdavClientError::Send(WebdavSendError::HttpStatus { status: 412, .. })) => {
+                err
             }
-            Err(err) => return Err(item_refusal(err)),
+            Err(err) => return Err(update_error(err)),
         };
 
+        let etag =
+            match self
+                .client
+                .app
+                .caldav_item_read(&mut self.client.session, calendar_id, item_id)
+            {
+                Ok(body) => match body.etag {
+                    Some(etag) => etag,
+                    None => return Err(update_error(refused)),
+                },
+                Err(WebdavClientError::Send(WebdavSendError::HttpStatus {
+                    status: 400 | 404 | 410,
+                    ..
+                })) => {
+                    return Err(recoded(ErrorCode::EventNotFound, refused)
+                        .context(format!("Item `{item_id}` not found in `{calendar_id}`")));
+                }
+                Err(err) => return Err(item_refusal(err)),
+            };
+
         self.client
-            .item_update(calendar_id, item_id, contents, Some(&etag))
+            .app
+            .caldav_item_update(
+                &mut self.client.session,
+                calendar_id,
+                item_id,
+                contents,
+                Some(&etag),
+            )
             .map_err(update_error)?;
         Ok(())
     }
@@ -414,7 +467,8 @@ impl CaldavBackend {
         if_match: Option<&str>,
     ) -> Result<()> {
         self.client
-            .item_delete(calendar_id, item_id, if_match)
+            .app
+            .caldav_item_delete(&mut self.client.session, calendar_id, item_id, if_match)
             .map_err(item_refusal)?;
         Ok(())
     }
@@ -634,7 +688,7 @@ mod tests {
     fn backend(script: Script) -> CaldavBackend {
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/calendars/me/").unwrap();
-        let client = CaldavHost::from_parts(script, base, Some(home));
+        let client = CaldavClient::from_parts(script, base, Some(home));
 
         CaldavBackend { client }
     }

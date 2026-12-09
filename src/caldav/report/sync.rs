@@ -8,7 +8,7 @@ use std::fmt;
 use anyhow::Result;
 use clap::Parser;
 use io_webdav::{
-    client::WebdavClient as _,
+    client::WebdavRun,
     rfc6578::sync_collection::{WebdavSyncChange, WebdavSyncCollectionOptions, WebdavSyncDelta},
 };
 use pimalaya_cli::{columns::Columns, error::ItemErrors, printer::Printer, sanitize};
@@ -53,7 +53,12 @@ impl CaldavReportSyncCommand {
         let opts = WebdavSyncCollectionOptions {
             fallback: self.fallback,
         };
-        let delta = client.item_sync(&self.calendar_id, self.sync_token.as_deref(), opts)?;
+        let delta = client.app.caldav_item_sync(
+            &mut client.session,
+            &self.calendar_id,
+            self.sync_token.as_deref(),
+            opts,
+        )?;
         let output = CaldavReportSyncOutput::new(delta);
 
         printer.out(&output)?;
@@ -166,10 +171,7 @@ mod tests {
     use url::Url;
 
     use super::CaldavReportSyncCommand;
-    use crate::{
-        caldav::client::{CaldavClient, CaldavHost},
-        http_script::Script,
-    };
+    use crate::{caldav::client::CaldavClient, http_script::Script};
 
     /// A printer keeping what it was handed, as JSON.
     #[derive(Default)]
@@ -217,7 +219,7 @@ mod tests {
         let base = Url::parse("https://dav.example.org/").unwrap();
         let home = base.join("/calendars/me/").unwrap();
         let (script, _) = Script::new([response.into_bytes()]);
-        let inner = CaldavHost::from_parts(script, base, Some(home));
+        let inner = CaldavClient::from_parts(script, base, Some(home));
 
         let command = CaldavReportSyncCommand {
             calendar_id: String::from("cal"),
@@ -225,9 +227,7 @@ mod tests {
             fallback: false,
         };
         let mut printer = Capture::default();
-        let err = command
-            .execute(&mut printer, CaldavClient::new(inner))
-            .unwrap_err();
+        let err = command.execute(&mut printer, inner).unwrap_err();
         assert!(err.downcast_ref::<PartialOutcome>().is_some(), "{err:#}");
 
         let output = printer.0.remove(0);

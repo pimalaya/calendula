@@ -7,7 +7,7 @@ use std::fmt;
 
 use anyhow::Result;
 use clap::Parser;
-use io_vdir::{client::VdirClient as _, collection::VdirCollection};
+use io_vdir::{client::VdirRun, collection::VdirCollection};
 use pimalaya_cli::{
     fields::Fields,
     printer::Printer,
@@ -33,7 +33,7 @@ pub struct VdirCollectionListCommand;
 
 impl VdirCollectionListCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: VdirClient) -> Result<()> {
-        let collections = client.collection_list()?;
+        let collections = client.app.vdir_collection_list(&client.root)?;
         let rows = collections.into_iter().map(CollectionRow::from).collect();
         printer.out(VdirCollectionListOutput { rows })
     }

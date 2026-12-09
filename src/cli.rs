@@ -351,7 +351,7 @@ mod tests {
         let paths = [absent_dir().join("config.toml")];
         let err = resolve_account(&paths, None).unwrap_err();
         let missing = err.downcast_ref::<ConfigMissingError>().unwrap();
-        assert_eq!(missing.path, paths[0]);
+        assert_eq!(missing.path, paths[0].to_string_lossy());
     }
 
     #[test]
