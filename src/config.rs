@@ -20,7 +20,8 @@ use std::{collections::HashMap, path::PathBuf};
 use anyhow::Result;
 #[cfg(any(feature = "caldav", feature = "jmap"))]
 use anyhow::bail;
-use io_free::run::Run;
+use io_free::{fs::path::FsPath, run::Run};
+use io_free_hosts::fs::std::fs_path_from_std;
 #[cfg(any(
     feature = "caldav",
     feature = "jmap",
@@ -78,10 +79,7 @@ impl Config {
     /// A missing configuration fails with pimalaya-config's
     /// `ConfigMissingError` itself, which `main` meets with the welcome.
     pub fn load(paths: &[PathBuf]) -> Result<Self> {
-        let paths: Vec<String> = paths
-            .iter()
-            .map(|path| path.to_string_lossy().into_owned())
-            .collect();
+        let paths: Vec<FsPath> = paths.iter().map(|path| fs_path_from_std(path)).collect();
 
         match App::local().run(|io| load::<Self, _>(io, &paths)) {
             Ok(config) => Ok(config),
@@ -706,6 +704,21 @@ mod tests {
 
         let mut config = Config::load(&[file.path().to_path_buf()]).unwrap();
         config.accounts.remove("a").unwrap()
+    }
+
+    /// A `-c` path that is not UTF-8 reaches the filesystem as spelled,
+    /// never through lossy text.
+    #[cfg(unix)]
+    #[test]
+    fn a_configuration_path_that_is_not_utf8_loads() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(OsStr::from_bytes(b"config-\xff.toml"));
+        fs::write(&path, "[accounts.a]\n").unwrap();
+
+        let config = Config::load(&[path]).unwrap();
+        assert!(config.accounts.contains_key("a"));
     }
 
     /// The loader expands a path, so no call site can read a literal

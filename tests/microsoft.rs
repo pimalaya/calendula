@@ -55,7 +55,7 @@ mod anonymous {
 mod credentialed {
     use std::{
         path::{Path, PathBuf},
-        sync::OnceLock,
+        sync::{Arc, OnceLock},
         time::Duration,
     };
 
@@ -76,17 +76,26 @@ mod credentialed {
         time: io_free_hosts::time::std;
     }
 
+    /// The configuration of the catalogue: the view its net module shares.
+    struct Config(Arc<NetView>);
+
+    impl AsRef<Arc<NetView>> for Config {
+        fn as_ref(&self) -> &Arc<NetView> {
+            &self.0
+        }
+    }
+
     /// The network settings a token is minted with: the default profile,
     /// each socket operation waiting a minute at most.
-    fn view() -> NetView {
+    fn config() -> Config {
         let timeout = Some(Duration::from_secs(60));
 
-        NetView {
+        Config(Arc::new(NetView {
             connect_timeout: timeout,
             read_timeout: timeout,
             write_timeout: timeout,
             ..NetView::default()
-        }
+        }))
     }
 
     /// The user read when `CALENDULA_MICROSOFT_USER` is unset: an app-only
@@ -113,8 +122,7 @@ mod credentialed {
             ]);
             let endpoint = format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token");
 
-            let view = view();
-            let mut app = App::new(&view);
+            let mut app = App::new(&config());
             let mut session = Oauth20Session::new(endpoint.parse().unwrap(), client_id);
             session.client_secret = Some(SecretString::from(secret));
 

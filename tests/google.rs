@@ -90,7 +90,11 @@ mod anonymous {
 }
 
 mod credentialed {
-    use std::{collections::BTreeSet, sync::OnceLock, time::Duration};
+    use std::{
+        collections::BTreeSet,
+        sync::{Arc, OnceLock},
+        time::Duration,
+    };
 
     use io_free_hosts::net::view::NetView;
     use io_oauth::{
@@ -112,17 +116,26 @@ mod credentialed {
         time: io_free_hosts::time::std;
     }
 
+    /// The configuration of the catalogue: the view its net module shares.
+    struct Config(Arc<NetView>);
+
+    impl AsRef<Arc<NetView>> for Config {
+        fn as_ref(&self) -> &Arc<NetView> {
+            &self.0
+        }
+    }
+
     /// The network settings a token is minted with: the default profile,
     /// each socket operation waiting a minute at most.
-    fn view() -> NetView {
+    fn config() -> Config {
         let timeout = Some(Duration::from_secs(60));
 
-        NetView {
+        Config(Arc::new(NetView {
             connect_timeout: timeout,
             read_timeout: timeout,
             write_timeout: timeout,
             ..NetView::default()
-        }
+        }))
     }
 
     /// The user acted as when `CALENDULA_GOOGLE_SERVICE_ACCOUNT_SUBJECT`
@@ -182,8 +195,7 @@ mod credentialed {
         let signer = Oauth20JwtBearerKey::from_pkcs8_pem(pem)
             .unwrap_or_else(|_| panic!("{KEY_VAR} holds no PKCS#8 key"));
 
-        let view = view();
-        let mut app = App::new(&view);
+        let mut app = App::new(&config());
         let mut session = Oauth20Session::new(endpoint.parse().unwrap(), email);
 
         let subject = subject();
