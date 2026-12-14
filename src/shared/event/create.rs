@@ -188,17 +188,19 @@ impl fmt::Display for EventCreatedOutput {
 #[cfg(all(test, feature = "vdir"))]
 mod tests {
     use core::fmt;
+    use std::fs;
 
     use anyhow::Result;
     use clap::Parser;
-    use pimalaya_cli::printer::Printer;
+    use pimalaya_cli::{output::Bytes, printer::Printer};
     use serde::Serialize;
 
-    use super::EventCreateCommand;
     use crate::{
         backend::Backend,
         config::{AccountConfig, Config, VdirConfig},
-        shared::{client::CalendarClient, item::CalendarItemQuery},
+        shared::{
+            client::CalendarClient, event::create::EventCreateCommand, item::CalendarItemQuery,
+        },
     };
 
     /// A printer dropping what it is handed.
@@ -209,11 +211,11 @@ mod tests {
             Ok(())
         }
 
-        fn event<T: std::fmt::Display + serde::Serialize>(&mut self, _event: T) -> Result<()> {
+        fn event<T: fmt::Display + Serialize>(&mut self, _event: T) -> Result<()> {
             Ok(())
         }
 
-        fn out_bytes(&mut self, _bytes: pimalaya_cli::output::Bytes) -> Result<()> {
+        fn out_bytes(&mut self, _bytes: Bytes) -> Result<()> {
             Ok(())
         }
 
@@ -225,7 +227,7 @@ mod tests {
     #[test]
     fn an_online_meeting_is_refused_off_pimdir_by_name() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("cal")).unwrap();
+        fs::create_dir(dir.path().join("cal")).unwrap();
         let client = || {
             let account = AccountConfig {
                 vdir: Some(VdirConfig {

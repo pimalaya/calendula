@@ -262,15 +262,10 @@ mod tests {
     use anyhow::Result;
     use clap::Parser;
     use jiff::Timestamp;
-    use pimalaya_cli::printer::Printer;
+    use pimalaya_cli::{output::Bytes, printer::Printer};
     use serde::Serialize;
 
-    use super::EventUpdateCommand;
-    use crate::{
-        backend::Backend,
-        config::{AccountConfig, Config},
-        shared::client::CalendarClient,
-    };
+    use crate::shared::{client::CalendarClient, event::update::EventUpdateCommand};
 
     /// A printer dropping what it is handed.
     struct Quiet;
@@ -280,11 +275,11 @@ mod tests {
             Ok(())
         }
 
-        fn event<T: std::fmt::Display + serde::Serialize>(&mut self, _event: T) -> Result<()> {
+        fn event<T: fmt::Display + Serialize>(&mut self, _event: T) -> Result<()> {
             Ok(())
         }
 
-        fn out_bytes(&mut self, _bytes: pimalaya_cli::output::Bytes) -> Result<()> {
+        fn out_bytes(&mut self, _bytes: Bytes) -> Result<()> {
             Ok(())
         }
 
@@ -320,20 +315,36 @@ mod tests {
 
     #[cfg(feature = "vdir")]
     mod vdir {
-        use super::*;
-        use crate::config::VdirConfig;
+        use std::fs;
+
+        use anyhow::Error;
+        use clap::Parser;
+        use tempfile::{TempDir, tempdir};
+
+        use crate::{
+            backend::Backend,
+            config::{AccountConfig, Config, VdirConfig},
+            shared::{
+                client::CalendarClient,
+                event::{
+                    create::EventCreateCommand,
+                    delete::EventDeleteCommand,
+                    update::tests::{EVENT, Quiet, update},
+                },
+            },
+        };
 
         /// A vdir home holding one calendar, `cal`, carrying `body`.
-        fn home(body: &str) -> (tempfile::TempDir, String) {
-            let dir = tempfile::tempdir().unwrap();
-            std::fs::create_dir(dir.path().join("cal")).unwrap();
+        fn home(body: &str) -> (TempDir, String) {
+            let dir = tempdir().unwrap();
+            fs::create_dir(dir.path().join("cal")).unwrap();
             let id = client(&dir)
                 .create_item("cal", body.as_bytes().to_vec(), None)
                 .unwrap();
             (dir, id)
         }
 
-        fn client(dir: &tempfile::TempDir) -> CalendarClient {
+        fn client(dir: &TempDir) -> CalendarClient {
             let account = AccountConfig {
                 vdir: Some(VdirConfig {
                     root: dir.path().to_path_buf(),
@@ -343,7 +354,7 @@ mod tests {
             CalendarClient::new(Config::default(), "a".into(), account, Backend::Auto).unwrap()
         }
 
-        fn stored(dir: &tempfile::TempDir, id: &str) -> String {
+        fn stored(dir: &TempDir, id: &str) -> String {
             let item = client(dir).get_item("cal", id).unwrap();
             String::from_utf8(item.contents).unwrap()
         }
@@ -397,10 +408,8 @@ mod tests {
 
         #[test]
         fn send_updates_is_refused_off_gcal_by_name_on_every_write() {
-            use crate::shared::event::{create::EventCreateCommand, delete::EventDeleteCommand};
-
             let (dir, id) = home(EVENT);
-            let refused = |err: anyhow::Error| {
+            let refused = |err: Error| {
                 let err = err.to_string();
                 assert!(err.contains("--send-updates"), "{err}");
                 assert!(err.contains("vdir backend"), "{err}");
@@ -454,25 +463,100 @@ mod tests {
 
     #[cfg(feature = "pimdir")]
     mod pimdir {
-        use io_pimdir::capability::{CALENDAR, PimdirCapability, PimdirSupport};
+        use std::{ops::Deref, path::Path};
 
-        use super::*;
-        use crate::config::PimdirConfig;
+        use anyhow::Error;
+        use clap::Parser;
+        use io_pimdir::{
+            capability::{CALENDAR, PimdirCapability, PimdirSupport},
+            change::PimdirWriteOp,
+            client::{PimdirStore, producer::PimdirProducer},
+            collection::{PimdirCheckpoint, PimdirCollectionId, PimdirScope},
+        };
+        use tempfile::{TempDir, tempdir};
+
+        use crate::{
+            backend::Backend,
+            config::{AccountConfig, Config, PimdirConfig},
+            shared::{
+                client::CalendarClient,
+                event::{
+                    create::EventCreateCommand,
+                    delete::EventDeleteCommand,
+                    update::tests::{EVENT, Quiet, update},
+                },
+            },
+        };
+
+        /// A temporary directory holding a pimdir store this process owns
+        /// for as long as the directory lives.
+        ///
+        /// A store opened again after its last handle dropped takes its
+        /// owner lock anew, and a child another test spawns holds the
+        /// dropped lock until it executes, so that open finds the store
+        /// owned. The handle held here keeps the lock in this process: every
+        /// later open shares it.
+        struct StoreDir {
+            _owner: PimdirStore,
+            dir: TempDir,
+        }
+
+        impl Deref for StoreDir {
+            type Target = TempDir;
+
+            fn deref(&self) -> &TempDir {
+                &self.dir
+            }
+        }
+
+        /// A fresh [`StoreDir`], its store created.
+        fn store_dir() -> StoreDir {
+            let dir = tempdir().unwrap();
+            let owner = PimdirStore::open(dir.path()).unwrap();
+
+            StoreDir { _owner: owner, dir }
+        }
+
+        /// Records the `caldav` source as syncing `collection` of the store
+        /// at `root`, under `account` when given, as a complete sync round
+        /// does.
+        fn sync_from(root: &Path, account: Option<&str>, collection: &str) {
+            let mut store = PimdirStore::open(root).unwrap();
+            if let Some(account) = account {
+                store = store.for_account(account);
+            }
+            store
+                .for_source("caldav")
+                .unwrap()
+                .write(vec![
+                    PimdirWriteOp::OpenRound {
+                        collection: PimdirCollectionId(collection.into()),
+                        scope: PimdirScope::unbounded(),
+                        band: false,
+                    },
+                    PimdirWriteOp::CloseRound {
+                        collection: PimdirCollectionId(collection.into()),
+                        coverage: PimdirScope::unbounded(),
+                        checkpoint: Some(PimdirCheckpoint(b"0".to_vec())),
+                    },
+                ])
+                .unwrap();
+        }
 
         /// A store holding one calendar, `cal`, carrying `EVENT` as an item
         /// the `caldav` source applied, and its public id.
-        fn store() -> (crate::pimdir::client::StoreDir, String) {
-            let dir = crate::pimdir::client::store_dir();
-            let store = io_pimdir::client::PimdirStore::open(dir.path()).unwrap();
+        fn store() -> (StoreDir, String) {
+            let dir = store_dir();
+            let store = PimdirStore::open(dir.path()).unwrap();
             store.ensure_collection("cal", "text/calendar").unwrap();
             drop(store);
-            crate::pimdir::client::sync_from(dir.path(), None, "cal");
+            sync_from(dir.path(), None, "cal");
 
             client(&dir)
                 .create_item("cal", EVENT.as_bytes().to_vec(), None)
                 .unwrap();
 
-            let mut owner = io_pimdir::client::PimdirStore::open(dir.path())
+            let mut owner = PimdirStore::open(dir.path())
                 .unwrap()
                 .for_source("caldav")
                 .unwrap();
@@ -488,7 +572,7 @@ mod tests {
             (dir, id)
         }
 
-        fn client(dir: &tempfile::TempDir) -> CalendarClient {
+        fn client(dir: &TempDir) -> CalendarClient {
             let account = AccountConfig {
                 pimdir: Some(PimdirConfig {
                     root: dir.path().to_path_buf(),
@@ -500,8 +584,8 @@ mod tests {
         }
 
         /// Declares every calendar capability for `caldav`, at `support`.
-        fn declare(dir: &tempfile::TempDir, support: PimdirSupport) {
-            let mut owner = io_pimdir::client::PimdirStore::open(dir.path())
+        fn declare(dir: &TempDir, support: PimdirSupport) {
+            let mut owner = PimdirStore::open(dir.path())
                 .unwrap()
                 .for_source("caldav")
                 .unwrap();
@@ -554,10 +638,8 @@ mod tests {
         /// write, before anything is queued.
         #[test]
         fn send_updates_is_refused_by_name_and_queues_nothing() {
-            use crate::shared::event::{create::EventCreateCommand, delete::EventDeleteCommand};
-
             let (dir, id) = store();
-            let refused = |err: anyhow::Error| {
+            let refused = |err: Error| {
                 let err = err.to_string();
                 assert!(err.contains("--send-updates"), "{err}");
                 assert!(err.contains("pimdir backend"), "{err}");
@@ -581,7 +663,7 @@ mod tests {
                 EventCreateCommand::try_parse_from([&["create"][..], &args[..]].concat()).unwrap();
             refused(create.execute(&mut Quiet, &mut client(&dir)).unwrap_err());
 
-            let producer = io_pimdir::client::producer::PimdirProducer::open(dir.path(), "t");
+            let producer = PimdirProducer::open(dir.path(), "t");
             assert!(producer.unwrap().pending_actions("cal").unwrap().is_empty());
         }
     }

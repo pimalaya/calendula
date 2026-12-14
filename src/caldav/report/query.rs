@@ -14,11 +14,7 @@ use jiff::tz::TimeZone;
 use pimalaya_cli::printer::Printer;
 
 use crate::{
-    caldav::{
-        backend::unreadable_row,
-        client::CaldavClient,
-        report::entries::{CaldavItemEntriesOutput, EntryRow},
-    },
+    caldav::{client::CaldavClient, report::entries::CaldavItemEntriesOutput},
     error::partial_when,
     shared::{event::list::local_zone, item::CalendarTimeRange},
 };
@@ -83,12 +79,7 @@ impl CaldavReportQueryCommand {
             .app
             .caldav_item_list(&mut client.session, &self.calendar_id, &filter)?;
 
-        let output = CaldavItemEntriesOutput {
-            rows: ok.items.into_iter().map(EntryRow::from).collect(),
-            truncated: ok.truncated,
-            errors: ok.unreadable.into_iter().map(unreadable_row).collect(),
-        };
-
+        let output = CaldavItemEntriesOutput::listed(ok);
         printer.out(&output)?;
         partial_when(&output.errors)
     }
@@ -164,7 +155,7 @@ mod tests {
     use clap::Parser;
     use jiff::tz::TimeZone;
 
-    use super::CaldavReportQueryCommand;
+    use crate::caldav::report::query::CaldavReportQueryCommand;
 
     fn filter(args: &[&str]) -> String {
         let argv = ["query", "cal"].iter().chain(args);

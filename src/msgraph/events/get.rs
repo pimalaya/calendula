@@ -6,6 +6,7 @@ use anyhow::Result;
 use clap::Parser;
 use io_msgraph::v1::rest::users::events::MsgraphEvent;
 use pimalaya_cli::printer::Printer;
+use serde_json::Value;
 
 use crate::{
     msgraph::{
@@ -30,10 +31,17 @@ impl MsgraphEventGetCommand {
         let value = client
             .raw_get(&["events", &self.event_id])
             .map_err(|err| coded(err, event_refusal))?;
-        let text = serde_json::from_value::<MsgraphEvent>(value.clone())
-            .map(|event| MsgraphEventOutput(event).to_string())
-            .unwrap_or_default();
 
-        printer.out(RawRead { value, text })
+        printer.out(event_read(value))
     }
+}
+
+/// The read of the event Graph sent as `value`: printed whole, a property
+/// io-msgraph does not model kept, its text form read through the model.
+pub(crate) fn event_read(value: Value) -> RawRead {
+    let text = serde_json::from_value::<MsgraphEvent>(value.clone())
+        .map(|event| MsgraphEventOutput(event).to_string())
+        .unwrap_or_default();
+
+    RawRead { value, text }
 }

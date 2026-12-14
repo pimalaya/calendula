@@ -66,7 +66,7 @@ impl fmt::Display for GcalSettingsOutput {
 mod tests {
     use serde_json::json;
 
-    use super::*;
+    use crate::gcal::settings::*;
 
     /// The settings print as Google sent them, `kind` and `etag` kept,
     /// the text one field each.

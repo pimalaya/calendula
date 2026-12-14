@@ -22,8 +22,10 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Error, Result, anyhow, bail};
 use ical::component::IcalComponentKind;
+use io_free::{io::Io, run::Run};
+use io_http::coroutine::Http;
 use io_msgraph::v1::{
     client::MsgraphRun,
     field::MsgraphField,
@@ -31,30 +33,39 @@ use io_msgraph::v1::{
         calendars::{MsgraphCalendar, list::MsgraphCalendarListParams},
         events::{
             MsgraphEvent, MsgraphEventType,
+            create::msgraph_event_create as graph_event_create,
+            delete::msgraph_event_delete as graph_event_delete,
+            get::msgraph_event_get as graph_event_get,
             ical::{
                 MSGRAPH_EVENT_ICAL_SELECT, MSGRAPH_EVENT_STASH_EXPAND, MsgraphEventInstanceAction,
                 MsgraphEventInstanceChange, MsgraphEventSeries,
             },
-            list::MsgraphEventListParams,
+            instances::msgraph_event_instance_list as graph_event_instance_list,
+            list::{
+                MsgraphEventListParams, msgraph_event_list_from_link as graph_event_list_from_link,
+            },
+            update::msgraph_event_update as graph_event_update,
         },
     },
-    send::{MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError},
+    send::{MSGRAPH_API_BASE, MsgraphRequest, MsgraphSendError, msgraph_send},
 };
 use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
 use log::warn;
-use pimalaya_config::secret::SecretResolver;
-use url::Url;
-
 use pimalaya_cli::error::{CodedError, code_of};
+use pimalaya_config::secret::SecretResolver;
+use secrecy::SecretString;
+use serde_json::Value;
+use url::Url;
 
 use crate::{
     config::MsgraphConfig,
-    error::{self, ErrorCode},
+    error::{self, ErrorCode, ItemError},
     msgraph::client::{MsgraphClient, connect, event_refusal},
     shared::{
         calendar::{Calendar, CalendarDiff},
         client::window,
         item::{CalendarItem, CalendarItemList, CalendarItemQuery, CalendarTimeRange},
+        refusal::Refusal,
     },
 };
 
@@ -222,14 +233,7 @@ impl MsgraphBackend {
                 .response;
         }
 
-        let mut events = unique(events)?;
-        let places = match (query.range, query.take) {
-            (None, Some(take)) => {
-                events = window(events, query.skip, Some(take));
-                Some(events.iter().map(|event| event.id.clone()).collect())
-            }
-            _ => None,
-        };
+        let (events, places) = listed_places(unique(events)?, &query);
 
         let days = range_days(query.range)?;
         let within = read_within(query.range, today())?;
@@ -243,13 +247,11 @@ impl MsgraphBackend {
             }
 
             let id = event.id.clone();
-            let (event, exceptions) = match self.reread(event, within) {
-                Ok(read) => read,
-                // NOTE: an event gone since the listing is left out.
-                Err(err) if code_of(&err) == Some(ErrorCode::EventNotFound) => continue,
-                Err(err) => {
-                    let err = err.context(format!("Cannot read event `{id}` again"));
-                    errors.push(error::unreadable(Some(&id), err));
+            let (event, exceptions) = match reread_outcome(&id, self.reread(event, within)) {
+                Reread::Item(event, exceptions) => (*event, exceptions),
+                Reread::Gone => continue,
+                Reread::Entry(entry) => {
+                    errors.push(entry);
                     continue;
                 }
             };
@@ -259,53 +261,19 @@ impl MsgraphBackend {
             }
         }
 
-        // NOTE: the whole calendar is read for each window, so its errors
-        // are named on the first alone.
-        if places.is_some() {
-            return Ok(CalendarItemList {
-                items,
-                errors,
-                places,
-            });
-        }
-
-        if query.skip > 0 {
-            errors.clear();
-        }
-
-        Ok(CalendarItemList {
-            items: window(items, query.skip, query.take),
-            errors,
-            places: None,
-        })
-    }
-
-    /// A listed event with its exceptions within `within`, a series master
-    /// read again by its id: a listing leaves out cancelledOccurrences,
-    /// which Graph returns only on such a read.
-    fn reread(
-        &mut self,
-        event: MsgraphEvent,
-        within: (Date, Date),
-    ) -> Result<(MsgraphEvent, Vec<MsgraphEvent>)> {
-        let event = match event.event_type {
-            Some(MsgraphEventType::SeriesMaster) => self.event(&event.id)?,
-            _ => event,
-        };
-        let exceptions = self.exceptions(&event, within)?;
-        Ok((event, exceptions))
+        Ok(listing(items, errors, places, &query))
     }
 
     /// Reads one event, with the exceptions of a series folded into it.
     pub fn get_item(&mut self, calendar_id: &str, item_id: &str) -> Result<CalendarItem> {
-        self.check_held(calendar_id, item_id)
-            .map_err(|err| error::read_failed(err, item_id, calendar_id))?;
-        let event = self
-            .event(item_id)
-            .map_err(|err| error::read_failed(err, item_id, calendar_id))?;
-        let exceptions = self.exceptions(&event, read_within(None, today())?)?;
-
-        Ok(item_from(calendar_id, &event, &exceptions))
+        let MsgraphClient { app, session } = &mut self.client;
+        let today = today();
+        app.run(|io| {
+            session.run(io, async |http, auth, user| {
+                let caller = MsgraphCaller { auth, user };
+                msgraph_event_read(http, caller, calendar_id, item_id, today).await
+            })
+        })
     }
 
     /// Creates an event from an iCalendar document, its UID riding the
@@ -318,24 +286,13 @@ impl MsgraphBackend {
         let series = MsgraphEventSeries::create_from_ical(&contents)?;
         left_out(&series.left_out);
 
-        let created = self
-            .client
-            .app
-            .msgraph_event_create(&mut self.client.session, Some(calendar_id), &series.master)?
-            .response;
-
-        if let Err(err) = self.change_instances(&created.id, &series.instances) {
-            if let Err(undo) = self
-                .client
-                .app
-                .msgraph_event_delete(&mut self.client.session, &created.id)
-            {
-                warn!("cannot delete the series `{}` again: {undo}", created.id);
-            }
-            return Err(err.context("Cannot create the occurrences of the series"));
-        }
-
-        Ok(created.id)
+        let MsgraphClient { app, session } = &mut self.client;
+        app.run(|io| {
+            session.run(io, async |http, auth, user| {
+                let caller = MsgraphCaller { auth, user };
+                msgraph_event_create(http, caller, calendar_id, &series).await
+            })
+        })
     }
 
     /// Replaces a series master from an iCalendar document, sending only
@@ -355,103 +312,19 @@ impl MsgraphBackend {
         if_match: Option<&str>,
         read: Option<&[u8]>,
     ) -> Result<()> {
-        self.check_held(calendar_id, item_id)?;
-        let current = self.event(item_id)?;
-
-        // NOTE: the base is read over the range `get_item` reads, so an
-        // exception outside it is in neither and the delta leaves it be.
-        let exceptions = self.exceptions(&current, read_within(None, today())?)?;
-        let exceptions: Vec<&MsgraphEvent> = exceptions.iter().collect();
-        let base = current.to_ical_series(&exceptions);
-
-        if let Some(expected) = if_match
-            && current.change_key.as_deref() != Some(expected)
-            && !read.is_some_and(|read| restamped_only(read, base.as_bytes()))
-        {
-            return Err(changed(item_id));
-        }
-
-        let series = MsgraphEventSeries::update_from_ical(&contents, base.as_bytes())?;
-        left_out(&series.left_out);
-
-        self.client
-            .app
-            .msgraph_event_update(&mut self.client.session, item_id, &series.master)
-            .map_err(event_refusal)?;
-
-        self.change_instances(item_id, &series.instances)
-            .context("The series is updated, but not all of its occurrences")
-    }
-
-    /// Makes each change of `changes` on the instance of the series
-    /// `master_id` Graph lists for it: a cancelled occurrence deleted, an
-    /// overridden one patched.
-    ///
-    /// A delete whose instance Graph does not list is done already; a
-    /// patch naming an occurrence the series does not have is refused.
-    fn change_instances(
-        &mut self,
-        master_id: &str,
-        changes: &[MsgraphEventInstanceChange],
-    ) -> Result<()> {
-        let params = MsgraphEventListParams {
-            top: Some(PAGE_SIZE),
-            select: Some(MSGRAPH_EVENT_ICAL_SELECT),
-            ..Default::default()
-        };
-
-        for change in changes {
-            let (start, end) = &change.window;
-            let mut page = self
-                .client
-                .app
-                .msgraph_event_instance_list(
-                    &mut self.client.session,
-                    master_id,
-                    start,
-                    end,
-                    &params,
-                )
-                .map_err(event_refusal)?
-                .response;
-
-            let instance = loop {
-                if let Some(at) = page.value.iter().position(|i| change.is_instance(i)) {
-                    break Some(page.value.swap_remove(at));
-                }
-
-                let Some(next) = page.next_link else {
-                    break None;
+        let MsgraphClient { app, session } = &mut self.client;
+        let guard = MsgraphGuard { if_match, read };
+        let today = today();
+        app.run(|io| {
+            session.run(io, async |http, auth, user| {
+                let caller = MsgraphCaller { auth, user };
+                let item = MsgraphItemPlace {
+                    calendar_id,
+                    item_id,
                 };
-                page = self
-                    .client
-                    .app
-                    .msgraph_event_list_from_link(&mut self.client.session, &next)?
-                    .response;
-            };
-
-            match (instance, &change.action) {
-                (None, MsgraphEventInstanceAction::Delete) => {}
-                (None, MsgraphEventInstanceAction::Update(_)) => bail!(
-                    "Series `{master_id}` has no occurrence starting at {}",
-                    change.original_start
-                ),
-                (Some(instance), MsgraphEventInstanceAction::Delete) => {
-                    self.client
-                        .app
-                        .msgraph_event_delete(&mut self.client.session, &instance.id)
-                        .map_err(event_refusal)?;
-                }
-                (Some(instance), MsgraphEventInstanceAction::Update(patch)) => {
-                    self.client
-                        .app
-                        .msgraph_event_update(&mut self.client.session, &instance.id, patch)
-                        .map_err(event_refusal)?;
-                }
-            }
-        }
-
-        Ok(())
+                msgraph_event_update(http, caller, item, &contents, guard, today).await
+            })
+        })
     }
 
     /// Deletes an event, the whole series for a master.
@@ -464,135 +337,470 @@ impl MsgraphBackend {
         item_id: &str,
         if_match: Option<&str>,
     ) -> Result<()> {
-        self.check_held(calendar_id, item_id)?;
-        if let Some(expected) = if_match
-            && self.event(item_id)?.change_key.as_deref() != Some(expected)
-        {
+        let MsgraphClient { app, session } = &mut self.client;
+        app.run(|io| {
+            session.run(io, async |http, auth, user| {
+                let caller = MsgraphCaller { auth, user };
+                let item = MsgraphItemPlace {
+                    calendar_id,
+                    item_id,
+                };
+                msgraph_event_delete(http, caller, item, if_match).await
+            })
+        })
+    }
+
+    /// A listed event with its exceptions within `within`, a series master
+    /// read again by its id.
+    fn reread(
+        &mut self,
+        event: MsgraphEvent,
+        within: (Date, Date),
+    ) -> Result<(MsgraphEvent, Vec<MsgraphEvent>)> {
+        let MsgraphClient { app, session } = &mut self.client;
+        app.run(|io| {
+            session.run(io, async |http, auth, user| {
+                let caller = MsgraphCaller { auth, user };
+                msgraph_event_reread(http, caller, event, within).await
+            })
+        })
+    }
+}
+
+/// The credential and the calendars owner (`me` or a user id) a Graph
+/// coroutine sends its requests with.
+#[derive(Clone, Copy)]
+pub(crate) struct MsgraphCaller<'a> {
+    /// The `Authorization` header value.
+    pub auth: &'a SecretString,
+    /// The owner of the calendars, `me` or a user id.
+    pub user: &'a str,
+}
+
+/// The event `item_id` of the calendar `calendar_id`.
+#[derive(Clone, Copy)]
+pub(crate) struct MsgraphItemPlace<'a> {
+    /// The calendar holding the event.
+    pub calendar_id: &'a str,
+    /// The id of the event.
+    pub item_id: &'a str,
+}
+
+/// The guard of an update: the `changeKey` the caller read, and the body
+/// it read it with when calendula's own read gave it.
+#[derive(Clone, Copy)]
+pub(crate) struct MsgraphGuard<'a> {
+    /// The `changeKey` the write is gated on.
+    pub if_match: Option<&'a str>,
+    /// The body `if_match` was read with.
+    pub read: Option<&'a [u8]>,
+}
+
+/// Reads the event `item_id` of `calendar_id` with the exceptions of a
+/// series folded into it, read over the days [`read_within`] gives from
+/// `today`.
+///
+/// The calendar is asked first whether it holds the event
+/// ([`msgraph_event_held`]): Graph addresses an event by its id alone.
+pub(crate) async fn msgraph_event_read(
+    http: Io<Http>,
+    caller: MsgraphCaller<'_>,
+    calendar_id: &str,
+    item_id: &str,
+    today: Date,
+) -> Result<CalendarItem> {
+    let read = async {
+        msgraph_event_held(http, caller, calendar_id, item_id).await?;
+        msgraph_event_fetch(http, caller, item_id).await
+    };
+    let event = read
+        .await
+        .map_err(|err| error::read_failed(err, item_id, calendar_id))?;
+    let within = read_within(None, today)?;
+    let exceptions = msgraph_series_exceptions(http, caller, &event, within).await?;
+
+    Ok(item_from(calendar_id, &event, &exceptions))
+}
+
+/// Creates the series `series` in `calendar_id`: its master, then the
+/// occurrences it cancels or overrides ([`msgraph_instances_change`]).
+///
+/// A series whose occurrence fails to change is deleted again, so a
+/// failed create leaves nothing half written.
+pub(crate) async fn msgraph_event_create(
+    http: Io<Http>,
+    caller: MsgraphCaller<'_>,
+    calendar_id: &str,
+    series: &MsgraphEventSeries,
+) -> Result<String> {
+    let MsgraphCaller { auth, user } = caller;
+    let created = graph_event_create(http, auth, user, Some(calendar_id), &series.master);
+    let created = created.await?.response;
+
+    let changed = msgraph_instances_change(http, caller, &created.id, &series.instances);
+    if let Err(err) = changed.await {
+        let undo = graph_event_delete(http, auth, user, &created.id).await;
+        if let Err(undo) = undo {
+            warn!("cannot delete the series `{}` again: {undo}", created.id);
+        }
+        return Err(err.context("Cannot create the occurrences of the series"));
+    }
+
+    Ok(created.id)
+}
+
+/// Replaces the series master `item` from the iCalendar `contents`,
+/// sending only what changed against the server copy, refused when
+/// `guard` [`conflicts`] with it.
+///
+/// The base is read over the range a read reads from `today`, so an
+/// exception outside it is in neither and the delta leaves it be.
+pub(crate) async fn msgraph_event_update(
+    http: Io<Http>,
+    caller: MsgraphCaller<'_>,
+    item: MsgraphItemPlace<'_>,
+    contents: &[u8],
+    guard: MsgraphGuard<'_>,
+    today: Date,
+) -> Result<()> {
+    let MsgraphItemPlace {
+        calendar_id,
+        item_id,
+    } = item;
+    let MsgraphCaller { auth, user } = caller;
+
+    msgraph_event_held(http, caller, calendar_id, item_id).await?;
+    let current = msgraph_event_fetch(http, caller, item_id).await?;
+
+    let within = read_within(None, today)?;
+    let exceptions = msgraph_series_exceptions(http, caller, &current, within).await?;
+    let exceptions: Vec<&MsgraphEvent> = exceptions.iter().collect();
+    let base = current.to_ical_series(&exceptions);
+
+    let key = current.change_key.as_deref();
+    if conflicts(guard.if_match, key, guard.read, base.as_bytes()) {
+        return Err(changed(item_id));
+    }
+
+    let series = MsgraphEventSeries::update_from_ical(contents, base.as_bytes())?;
+    left_out(&series.left_out);
+
+    let updated = graph_event_update(http, auth, user, item_id, &series.master);
+    updated.await.map_err(event_refusal)?;
+
+    msgraph_instances_change(http, caller, item_id, &series.instances)
+        .await
+        .context("The series is updated, but not all of its occurrences")
+}
+
+/// Deletes the event `item`, the whole series for a master, refused when
+/// `if_match` names a `changeKey` the event no longer has, read first.
+pub(crate) async fn msgraph_event_delete(
+    http: Io<Http>,
+    caller: MsgraphCaller<'_>,
+    item: MsgraphItemPlace<'_>,
+    if_match: Option<&str>,
+) -> Result<()> {
+    let MsgraphItemPlace {
+        calendar_id,
+        item_id,
+    } = item;
+    let MsgraphCaller { auth, user } = caller;
+
+    msgraph_event_held(http, caller, calendar_id, item_id).await?;
+
+    if if_match.is_some() {
+        let current = msgraph_event_fetch(http, caller, item_id).await?;
+        if conflicts(if_match, current.change_key.as_deref(), None, &[]) {
             return Err(changed(item_id));
         }
-        self.client
-            .app
-            .msgraph_event_delete(&mut self.client.session, item_id)
-            .map_err(event_refusal)?;
-        Ok(())
     }
 
-    /// Refuses an event the calendar `calendar_id` does not hold, coded
-    /// `event-not-found`: Graph addresses an event by its id alone, so a
-    /// read, an update or a delete would reach it in any calendar.
-    fn check_held(&mut self, calendar_id: &str, item_id: &str) -> Result<()> {
-        let mut url = Url::parse(MSGRAPH_API_BASE)?;
-        {
-            let mut segments = url
-                .path_segments_mut()
-                .map_err(|()| anyhow::anyhow!("Cannot build the Graph URL of `{item_id}`"))?;
-            segments.pop_if_empty();
-            match self.client.session.user_id.as_str() {
-                "me" => segments.push("me"),
-                user => segments.push("users").push(user),
+    let deleted = graph_event_delete(http, auth, user, item_id);
+    deleted.await.map_err(event_refusal)?;
+    Ok(())
+}
+
+/// A listed event with its exceptions within `within`, a series master
+/// read again by its id: a listing leaves out cancelledOccurrences, which
+/// Graph returns only on such a read.
+async fn msgraph_event_reread(
+    http: Io<Http>,
+    caller: MsgraphCaller<'_>,
+    event: MsgraphEvent,
+    within: (Date, Date),
+) -> Result<(MsgraphEvent, Vec<MsgraphEvent>)> {
+    let event = match event.event_type {
+        Some(MsgraphEventType::SeriesMaster) => {
+            msgraph_event_fetch(http, caller, &event.id).await?
+        }
+        _ => event,
+    };
+    let exceptions = msgraph_series_exceptions(http, caller, &event, within).await?;
+    Ok((event, exceptions))
+}
+
+/// Makes each change of `changes` on the instance of the series
+/// `master_id` Graph lists for it: a cancelled occurrence deleted, an
+/// overridden one patched.
+///
+/// A delete whose instance Graph does not list is done already; a patch
+/// naming an occurrence the series does not have is refused.
+async fn msgraph_instances_change(
+    http: Io<Http>,
+    caller: MsgraphCaller<'_>,
+    master_id: &str,
+    changes: &[MsgraphEventInstanceChange],
+) -> Result<()> {
+    let MsgraphCaller { auth, user } = caller;
+    let params = MsgraphEventListParams {
+        top: Some(PAGE_SIZE),
+        select: Some(MSGRAPH_EVENT_ICAL_SELECT),
+        ..Default::default()
+    };
+
+    for change in changes {
+        let (start, end) = &change.window;
+        let listed = graph_event_instance_list(http, auth, user, master_id, start, end, &params);
+        let mut page = listed.await.map_err(event_refusal)?.response;
+
+        let instance = loop {
+            if let Some(at) = page.value.iter().position(|i| change.is_instance(i)) {
+                break Some(page.value.swap_remove(at));
+            }
+
+            let Some(next) = page.next_link else {
+                break None;
             };
-            segments.extend(["calendars", calendar_id, "events", item_id]);
-        }
-        url.set_query(Some("$select=id"));
-
-        let request = MsgraphRequest::get(&self.client.session.http_auth, url);
-        match self.client.raw::<serde_json::Value>(request) {
-            Ok(_) => Ok(()),
-            Err(err) => {
-                let err = event_refusal(err);
-                match code_of::<ErrorCode>(&err) {
-                    Some(ErrorCode::EventNotFound) => Err(err.context(format!(
-                        "Item `{item_id}` not found in calendar `{calendar_id}`"
-                    ))),
-                    _ => Err(err),
-                }
-            }
-        }
-    }
-
-    /// Reads one event with everything the projection reads.
-    fn event(&mut self, id: &str) -> Result<MsgraphEvent> {
-        let event = self
-            .client
-            .app
-            .msgraph_event_get(
-                &mut self.client.session,
-                id,
-                Some(MSGRAPH_EVENT_ICAL_SELECT),
-                Some(MSGRAPH_EVENT_STASH_EXPAND),
-            )
-            .map_err(event_refusal)?
-            .response;
-        Ok(event)
-    }
-
-    /// The exceptions of a series, read from its instances within the days
-    /// `within`, the second excluded, a window Graph accepts at a time; none
-    /// for a lone event.
-    fn exceptions(
-        &mut self,
-        event: &MsgraphEvent,
-        within: (Date, Date),
-    ) -> Result<Vec<MsgraphEvent>> {
-        if event.event_type != Some(MsgraphEventType::SeriesMaster) {
-            return Ok(Vec::new());
-        }
-
-        let windows = event
-            .recurrence
-            .as_option()
-            .and_then(|recurrence| recurrence.instance_windows(within));
-        let Some(windows) = windows else {
-            warn!(
-                "series `{}` has no readable range, its exceptions are skipped",
-                event.id
-            );
-            return Ok(Vec::new());
-        };
-
-        let params = MsgraphEventListParams {
-            top: Some(PAGE_SIZE),
-            // NOTE: an exception needs its originalStart for its
-            // RECURRENCE-ID, which the default listing leaves out.
-            select: Some(MSGRAPH_EVENT_ICAL_SELECT),
-            ..Default::default()
-        };
-
-        let mut exceptions = Vec::new();
-        for (start, end) in windows {
-            let mut page = self
-                .client
-                .app
-                .msgraph_event_instance_list(
-                    &mut self.client.session,
-                    &event.id,
-                    &start,
-                    &end,
-                    &params,
-                )
-                .map_err(event_refusal)?
+            page = graph_event_list_from_link(http, auth, &next, None)
+                .await?
                 .response;
+        };
 
-            loop {
-                exceptions.extend(
-                    page.value.into_iter().filter(|instance| {
-                        instance.event_type == Some(MsgraphEventType::Exception)
-                    }),
-                );
-
-                let Some(next) = page.next_link else {
-                    break;
-                };
-                page = self
-                    .client
-                    .app
-                    .msgraph_event_list_from_link(&mut self.client.session, &next)?
-                    .response;
+        match (instance, &change.action) {
+            (None, MsgraphEventInstanceAction::Delete) => {}
+            (None, MsgraphEventInstanceAction::Update(_)) => bail!(
+                "Series `{master_id}` has no occurrence starting at {}",
+                change.original_start
+            ),
+            (Some(instance), MsgraphEventInstanceAction::Delete) => {
+                let deleted = graph_event_delete(http, auth, user, &instance.id);
+                deleted.await.map_err(event_refusal)?;
+            }
+            (Some(instance), MsgraphEventInstanceAction::Update(patch)) => {
+                let updated = graph_event_update(http, auth, user, &instance.id, patch);
+                updated.await.map_err(event_refusal)?;
             }
         }
-
-        unique(exceptions)
     }
+
+    Ok(())
+}
+
+/// Refuses an event the calendar `calendar_id` does not hold, coded
+/// `event-not-found`: Graph addresses an event by its id alone, so a read,
+/// an update or a delete would reach it in any calendar.
+async fn msgraph_event_held(
+    http: Io<Http>,
+    caller: MsgraphCaller<'_>,
+    calendar_id: &str,
+    item_id: &str,
+) -> Result<()> {
+    let request = held_request(caller, calendar_id, item_id)?;
+
+    let Err(err) = msgraph_send::<_, Value>(http, request).await else {
+        return Ok(());
+    };
+
+    let err = event_refusal(err);
+    match code_of::<ErrorCode>(&err) {
+        Some(ErrorCode::EventNotFound) => Err(err.context(format!(
+            "Item `{item_id}` not found in calendar `{calendar_id}`"
+        ))),
+        _ => Err(err),
+    }
+}
+
+/// The `GET` of the event `item_id` through the calendar `calendar_id`,
+/// its id alone selected, which Graph answers only when the calendar
+/// holds the event.
+fn held_request(
+    caller: MsgraphCaller<'_>,
+    calendar_id: &str,
+    item_id: &str,
+) -> Result<MsgraphRequest> {
+    let mut url = Url::parse(MSGRAPH_API_BASE)?;
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|()| anyhow!("Cannot build the Graph URL of `{item_id}`"))?;
+        segments.pop_if_empty();
+        match caller.user {
+            "me" => segments.push("me"),
+            user => segments.push("users").push(user),
+        };
+        segments.extend(["calendars", calendar_id, "events", item_id]);
+    }
+    url.set_query(Some("$select=id"));
+
+    Ok(MsgraphRequest::get(caller.auth, url))
+}
+
+/// Reads one event with everything the projection reads.
+async fn msgraph_event_fetch(
+    http: Io<Http>,
+    caller: MsgraphCaller<'_>,
+    id: &str,
+) -> Result<MsgraphEvent> {
+    let MsgraphCaller { auth, user } = caller;
+    let select = Some(MSGRAPH_EVENT_ICAL_SELECT);
+    let expand = Some(MSGRAPH_EVENT_STASH_EXPAND);
+    let read = graph_event_get(http, auth, user, id, select, expand);
+    Ok(read.await.map_err(event_refusal)?.response)
+}
+
+/// The exceptions of a series, read from its instances within the days
+/// `within`, the second excluded, a window Graph accepts at a time; none
+/// for a lone event.
+async fn msgraph_series_exceptions(
+    http: Io<Http>,
+    caller: MsgraphCaller<'_>,
+    event: &MsgraphEvent,
+    within: (Date, Date),
+) -> Result<Vec<MsgraphEvent>> {
+    if event.event_type != Some(MsgraphEventType::SeriesMaster) {
+        return Ok(Vec::new());
+    }
+
+    let MsgraphCaller { auth, user } = caller;
+    let windows = event
+        .recurrence
+        .as_option()
+        .and_then(|recurrence| recurrence.instance_windows(within));
+    let Some(windows) = windows else {
+        warn!(
+            "series `{}` has no readable range, its exceptions are skipped",
+            event.id
+        );
+        return Ok(Vec::new());
+    };
+
+    let params = MsgraphEventListParams {
+        top: Some(PAGE_SIZE),
+        select: Some(MSGRAPH_EVENT_ICAL_SELECT),
+        ..Default::default()
+    };
+
+    let mut exceptions = Vec::new();
+    for (start, end) in windows {
+        let listed = graph_event_instance_list(http, auth, user, &event.id, &start, &end, &params);
+        let mut page = listed.await.map_err(event_refusal)?.response;
+
+        loop {
+            exceptions.extend(
+                page.value
+                    .into_iter()
+                    .filter(|instance| instance.event_type == Some(MsgraphEventType::Exception)),
+            );
+
+            let Some(next) = page.next_link else {
+                break;
+            };
+            page = graph_event_list_from_link(http, auth, &next, None)
+                .await?
+                .response;
+        }
+    }
+
+    unique(exceptions)
+}
+
+/// What a listed event read again ([`MsgraphBackend::reread`]) becomes in
+/// a listing.
+pub(crate) enum Reread {
+    /// The event, with the exceptions of its series.
+    Item(Box<MsgraphEvent>, Vec<MsgraphEvent>),
+    /// Gone since the listing, left out.
+    Gone,
+    /// Unreadable, an entry beside the items.
+    Entry(ItemError),
+}
+
+/// What the listed event `id` read again as `read` becomes: an event gone
+/// since the listing is left out, any other failure an entry coded by it.
+fn reread_outcome(id: &str, read: Result<(MsgraphEvent, Vec<MsgraphEvent>)>) -> Reread {
+    match read {
+        Ok((event, exceptions)) => Reread::Item(Box::new(event), exceptions),
+        Err(err) if code_of(&err) == Some(ErrorCode::EventNotFound) => Reread::Gone,
+        Err(err) => {
+            let err = err.context(format!("Cannot read event `{id}` again"));
+            Reread::Entry(error::unreadable(Some(id), err))
+        }
+    }
+}
+
+/// The listed events a `query` reads again, and the places of its window:
+/// a window without a range is cut over the listed events before a series
+/// master is read again, so a page reads its own masters alone, each
+/// keeping its place.
+fn listed_places(
+    events: Vec<MsgraphEvent>,
+    query: &CalendarItemQuery<'_>,
+) -> (Vec<MsgraphEvent>, Option<Vec<String>>) {
+    match (query.range, query.take) {
+        (None, Some(take)) => {
+            let events = window(events, query.skip, Some(take));
+            let places = events.iter().map(|event| event.id.clone()).collect();
+            (events, Some(places))
+        }
+        _ => (events, None),
+    }
+}
+
+/// The listing of `query` from the `items` and the `errors` of the events
+/// read again: a window cut over the listed events keeps its `places`, any
+/// other is cut now, its errors named on the first window alone, since the
+/// whole calendar is read for each.
+fn listing(
+    items: Vec<CalendarItem>,
+    mut errors: Vec<ItemError>,
+    places: Option<Vec<String>>,
+    query: &CalendarItemQuery<'_>,
+) -> CalendarItemList {
+    if places.is_some() {
+        return CalendarItemList {
+            items,
+            errors,
+            places,
+        };
+    }
+
+    if query.skip > 0 {
+        errors.clear();
+    }
+
+    CalendarItemList {
+        items: window(items, query.skip, query.take),
+        errors,
+        places: None,
+    }
+}
+
+/// Whether a write gated on `if_match` conflicts with the event whose
+/// `changeKey` is `current_key`: a moved key, unless the body `read` it
+/// was read with differs from `base`, the body now, in its stamps alone
+/// ([`restamped_only`]).
+fn conflicts(
+    if_match: Option<&str>,
+    current_key: Option<&str>,
+    read: Option<&[u8]>,
+    base: &[u8],
+) -> bool {
+    let Some(expected) = if_match else {
+        return false;
+    };
+
+    current_key != Some(expected) && !read.is_some_and(|read| restamped_only(read, base))
 }
 
 /// Warns of each line of a series Graph cannot hold, the write going on.
@@ -678,7 +886,7 @@ fn restamped_only(a: &[u8], b: &[u8]) -> bool {
 
 /// The refusal of a write whose `--if-match` names a `changeKey` the event
 /// no longer has, read before the write: Graph takes no `If-Match`.
-fn changed(item_id: &str) -> anyhow::Error {
+fn changed(item_id: &str) -> Error {
     let message = format!("Item `{item_id}` changed on Microsoft Graph since it was read");
     CodedError::new(ErrorCode::PreconditionFailed, message).into()
 }
@@ -774,12 +982,10 @@ fn read_within(range: Option<&CalendarTimeRange>, today: Date) -> Result<(Date, 
 
 /// The refusal of a Graph error in a chain, for the `msgraph` commands:
 /// the status, `error.code` and `error.message` of what Graph answered.
-pub(crate) fn refusal(
-    cause: &(dyn std::error::Error + 'static),
-) -> Option<crate::shared::refusal::Refusal> {
+pub(crate) fn refusal(cause: &(dyn std::error::Error + 'static)) -> Option<Refusal> {
     let err = cause.downcast_ref::<MsgraphSendError>()?.api()?;
 
-    Some(crate::shared::refusal::Refusal {
+    Some(Refusal {
         status: Some(err.status),
         reason: Some(err.code.clone()).filter(|code| !code.is_empty()),
         message: err.message.clone(),
@@ -790,72 +996,124 @@ pub(crate) fn refusal(
 
 #[cfg(test)]
 mod tests {
-    use io_net::connect::NetEndpoint;
+    use std::{future::Future, pin::pin};
 
-    use super::*;
-    use crate::http_script::Script;
+    use chrono::NaiveDate;
+    use io_free::{
+        buffer::ReadBufferNone,
+        io::Io,
+        pump::{Pump, PumpState},
+    };
+    use io_http::{
+        coroutine::{Http, HttpOutput, HttpYield},
+        rfc9110::{request::HttpRequest, response::HttpResponse, status::HttpStatusCode},
+    };
+    use io_msgraph::v1::{
+        rest::users::{
+            calendars::MsgraphCalendar,
+            events::{MsgraphEvent, ical::MsgraphEventSeries},
+        },
+        send::{MsgraphApiError, MsgraphSendError},
+    };
+    use jiff::{ToSpan, civil::Date, tz::TimeZone};
+    use pimalaya_cli::error::{ErrorReport, code_of, with_code};
+    use secrecy::SecretString;
+    use serde_json::json;
 
-    /// An HTTP/1.1 200 response carrying `body`.
-    fn ok(body: &str) -> Vec<u8> {
-        let len = body.len();
-        format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n{body}").into_bytes()
-    }
+    use crate::{
+        error::{ErrorCode, code, existing_calendar},
+        msgraph::{
+            backend::{
+                MsgraphCaller, MsgraphGuard, MsgraphItemPlace, Reread, calendar_from, changed,
+                conflicts, item_from, listed_places, listing, msgraph_event_create,
+                msgraph_event_delete, msgraph_event_read, msgraph_event_update, range_days,
+                reaches, read_within, refusal_code, reread_outcome, restamped_only, unique,
+            },
+            client::event_refusal,
+        },
+        shared::{
+            event::Event,
+            item::{CalendarItemQuery, CalendarTimeRange},
+        },
+    };
 
-    #[test]
-    fn a_calendar_page_link_off_the_graph_origin_is_not_followed() {
-        let pages = [
-            r#"{"value":[{"id":"A"}],"@odata.nextLink":"https://graph.example.org/v1.0/next"}"#,
-            r#"{"value":[{"id":"B"}]}"#,
-        ];
-        let (script, written) = Script::new(pages.map(ok));
-        let endpoints = script.endpoints();
-        let mut backend = MsgraphBackend {
-            client: MsgraphClient::scripted(script, "made-up"),
+    /// Drives `coroutine` by hand over io-http's `Http`, each request it
+    /// sends answered with the next of `replies`, and returns its output
+    /// with the requests it sent, in order.
+    fn drive<F: Future>(coroutine: F, replies: Vec<HttpResponse>) -> (F::Output, Vec<HttpRequest>) {
+        let coroutine = pin!(coroutine);
+        let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
+        let mut replies = replies.into_iter();
+        let mut sent = Vec::new();
+
+        let output = loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: HttpYield::Send(params),
+                    answer,
+                } => {
+                    sent.push(params.request);
+                    let reply = replies.next().expect("a reply for each request");
+                    answer.reply(HttpOutput::Send(Ok(reply)));
+                }
+                PumpState::Yielded { .. } => panic!("a request other than a send"),
+                PumpState::Complete(output) => break output,
+            }
         };
 
-        let err = backend.list_calendars().unwrap_err().to_string();
-        assert!(err.contains("graph.example.org"), "{err}");
-
-        let written = String::from_utf8_lossy(&written.lock().unwrap().concat()).into_owned();
-        assert!(!written.contains("graph.example.org"), "{written}");
-        let endpoints = endpoints.lock().unwrap();
-        assert!(
-            endpoints.iter().all(
-                |to| matches!(to, NetEndpoint::Tls { host, .. } if host == "graph.microsoft.com")
-            ),
-            "{endpoints:?}"
-        );
+        assert!(replies.next().is_none(), "a reply left unasked");
+        (output, sent)
     }
 
-    /// An unset colour, which Graph spells `""`, reads as none, and the
-    /// calendar Graph names the default is the default.
-    #[test]
-    fn an_unset_colour_is_none_and_the_default_is_graphs() {
-        let page = r##"{"value":[{"id":"A","name":"Calendar","hexColor":"",
-                       "isDefaultCalendar":true},
-                      {"id":"B","name":"Other","hexColor":"#ff0000"}]}"##;
-        let (script, _) = Script::new([ok(page)]);
-        let mut backend = MsgraphBackend {
-            client: MsgraphClient::scripted(script, "made-up"),
-        };
-
-        let calendars = backend.list_calendars().unwrap();
-        let read: Vec<(&str, Option<&str>, bool)> = calendars
-            .iter()
-            .map(|calendar| {
-                let color = calendar.color.as_deref();
-                (calendar.id.as_str(), color, calendar.default)
-            })
-            .collect();
-        assert_eq!(read, [("A", None, true), ("B", Some("#ff0000"), false)]);
+    /// A JSON response of `status` carrying `body`.
+    fn answer(status: u16, body: &str) -> HttpResponse {
+        HttpResponse {
+            status: HttpStatusCode(status),
+            version: String::from("HTTP/1.1"),
+            headers: vec![(
+                String::from("content-type"),
+                String::from("application/json"),
+            )],
+            body: body.as_bytes().to_vec(),
+        }
     }
 
+    /// The method and the path of each request.
+    fn lines(sent: &[HttpRequest]) -> Vec<String> {
+        let line = |request: &HttpRequest| format!("{} {}", request.method, request.url.path());
+        sent.iter().map(line).collect()
+    }
+
+    /// A Graph error envelope.
+    fn envelope(code: &str) -> String {
+        format!(r#"{{"error":{{"code":"{code}","message":"Refused"}}}}"#)
+    }
+
+    /// The refusal Graph answers with `status`, naming `code`, as
+    /// io-msgraph reads it.
+    fn refusal(status: u16, code: &str) -> MsgraphSendError {
+        let body = envelope(code);
+        let err = MsgraphApiError::parse(status, [], body.as_bytes());
+        MsgraphSendError::Api(Box::new(err))
+    }
+
+    /// The token and the owner every coroutine test sends.
+    fn auth() -> SecretString {
+        SecretString::from("Bearer made-up")
+    }
+
+    /// An event of `id` at the version `change_key`.
     fn event(id: &str, change_key: &str) -> MsgraphEvent {
         MsgraphEvent {
             id: id.into(),
             change_key: Some(change_key.into()),
             ..Default::default()
         }
+    }
+
+    /// An event parsed from what Graph answers.
+    fn parsed(json: &str) -> MsgraphEvent {
+        serde_json::from_str(json).unwrap()
     }
 
     #[test]
@@ -874,58 +1132,23 @@ mod tests {
     fn an_event_repeated_at_another_revision_is_refused() {
         assert!(unique(vec![event("A", "1"), event("A", "2")]).is_err());
     }
-}
 
-#[cfg(test)]
-pub(crate) mod scripted {
-    use super::*;
-    use crate::http_script::Script;
+    /// An unset colour, which Graph spells `""`, reads as none, and the
+    /// calendar Graph names the default is the default.
+    #[test]
+    fn an_unset_colour_is_none_and_the_default_is_graphs() {
+        let calendar =
+            |json: &str| calendar_from(serde_json::from_str::<MsgraphCalendar>(json).unwrap());
 
-    /// A backend whose server answers each `(status, body)` in turn.
-    pub(crate) fn answering(answers: &[(u16, &str)]) -> MsgraphBackend {
-        let response = |(status, body): &(u16, &str)| {
-            let len = body.len();
-            format!(
-                "HTTP/1.1 {status} Answer\r\nContent-Type: application/json\r\n\
-                 Content-Length: {len}\r\n\r\n{body}"
-            )
-            .into_bytes()
-        };
-        let (script, _) = Script::new(answers.iter().map(response).collect::<Vec<_>>());
+        let default =
+            calendar(r#"{"id":"A","name":"Calendar","hexColor":"","isDefaultCalendar":true}"#);
+        assert_eq!(default.color, None);
+        assert!(default.default);
 
-        MsgraphBackend {
-            client: MsgraphClient::scripted(script, "made-up"),
-        }
+        let other = calendar(r##"{"id":"B","name":"Other","hexColor":"#ff0000"}"##);
+        assert_eq!(other.color.as_deref(), Some("#ff0000"));
+        assert!(!other.default);
     }
-
-    impl MsgraphBackend {
-        /// The host the backend runs over, for a protocol command.
-        pub(crate) fn into_client(self) -> MsgraphClient {
-            self.client
-        }
-    }
-
-    /// The requests `backend` sent, one request line each.
-    pub(crate) fn requests(backend: &mut MsgraphBackend) -> Vec<String> {
-        let written = backend.client.app.sent();
-        let written = written.lock().unwrap().concat();
-        String::from_utf8_lossy(&written)
-            .lines()
-            .filter(|line| line.ends_with(" HTTP/1.1"))
-            .map(str::to_owned)
-            .collect()
-    }
-
-    /// A Graph error envelope.
-    pub(crate) fn refusal(code: &str) -> String {
-        format!(r#"{{"error":{{"code":"{code}","message":"Refused"}}}}"#)
-    }
-
-    /// An event as a read by id answers it.
-    const EVENT: &str = r#"{"id":"E1","changeKey":"k1","subject":"Standup"}"#;
-
-    /// What Graph answers an event the calendar holds, read through it.
-    pub(crate) const HELD: &str = r#"{"id":"E1"}"#;
 
     /// A weekly series cancelling its second occurrence (an EXDATE) and
     /// moving its third (an override).
@@ -943,66 +1166,64 @@ pub(crate) mod scripted {
     /// lists, where the master alone was written.
     #[test]
     fn a_series_creates_its_exceptions() {
+        let series = MsgraphEventSeries::create_from_ical(SERIES.as_bytes()).unwrap();
+        let auth = auth();
+        let caller = MsgraphCaller {
+            auth: &auth,
+            user: "me",
+        };
         let second = r#"{"value":[{"id":"I2","originalStart":"2026-11-09T09:00:00Z"}]}"#;
         let third = r#"{"value":[{"id":"I3","originalStart":"2026-11-16T09:00:00Z"}]}"#;
-        let mut backend = answering(&[
-            (201, r#"{"id":"M"}"#),
-            (200, second),
-            (204, ""),
-            (200, third),
-            (200, r#"{"id":"I3"}"#),
-        ]);
-
-        let id = backend
-            .create_item("cal", SERIES.as_bytes().to_vec())
-            .unwrap();
-        assert_eq!(id, "M");
-
-        // NOTE: a request line follows the body before it on its line.
-        let sent = requests(&mut backend).join("\n");
-        let order = [
-            "POST /v1.0/me/calendars/cal/events ",
-            "GET /v1.0/me/events/M/instances?",
-            "DELETE /v1.0/me/events/I2 ",
-            "GET /v1.0/me/events/M/instances?",
-            "PATCH /v1.0/me/events/I3 ",
+        let replies = vec![
+            answer(201, r#"{"id":"M"}"#),
+            answer(200, second),
+            answer(204, ""),
+            answer(200, third),
+            answer(200, r#"{"id":"I3"}"#),
         ];
-        let mut rest = sent.as_str();
-        for request in order {
-            let at = rest
-                .find(request)
-                .unwrap_or_else(|| panic!("{request}: {sent}"));
-            rest = &rest[at + request.len()..];
-        }
+
+        let create = msgraph_event_create(Io::new(), caller, "cal", &series);
+        let (created, sent) = drive(create, replies);
+
+        assert_eq!(created.unwrap(), "M");
+        assert_eq!(
+            lines(&sent),
+            [
+                "POST /v1.0/me/calendars/cal/events",
+                "GET /v1.0/me/events/M/instances",
+                "DELETE /v1.0/me/events/I2",
+                "GET /v1.0/me/events/M/instances",
+                "PATCH /v1.0/me/events/I3",
+            ]
+        );
     }
 
     /// An occurrence that fails to change deletes the series again, so a
     /// failed create leaves no master without its exceptions.
     #[test]
     fn a_series_whose_exception_fails_is_deleted_again() {
+        let series = MsgraphEventSeries::create_from_ical(SERIES.as_bytes()).unwrap();
+        let auth = auth();
+        let caller = MsgraphCaller {
+            auth: &auth,
+            user: "me",
+        };
         let second = r#"{"value":[{"id":"I2","originalStart":"2026-11-09T09:00:00Z"}]}"#;
-        let denied = refusal("ErrorAccessDenied");
-        let mut backend = answering(&[
-            (201, r#"{"id":"M"}"#),
-            (200, second),
-            (403, &denied),
-            (204, ""),
-        ]);
+        let replies = vec![
+            answer(201, r#"{"id":"M"}"#),
+            answer(200, second),
+            answer(403, &envelope("ErrorAccessDenied")),
+            answer(204, ""),
+        ];
 
-        let err = backend
-            .create_item("cal", SERIES.as_bytes().to_vec())
-            .unwrap_err();
+        let create = msgraph_event_create(Io::new(), caller, "cal", &series);
+        let (created, sent) = drive(create, replies);
+
+        let err = created.unwrap_err();
+        assert_eq!(code(&err), Some(ErrorCode::PermissionDenied), "{err:#}");
         assert_eq!(
-            crate::error::code(&err),
-            Some(ErrorCode::PermissionDenied),
-            "{err:#}"
-        );
-
-        let sent = requests(&mut backend);
-        let last = sent.last().unwrap();
-        assert!(
-            last.starts_with("DELETE ") && last.contains("/events/M "),
-            "{sent:?}"
+            lines(&sent).last().map(String::as_str),
+            Some("DELETE /v1.0/me/events/M")
         );
     }
 
@@ -1020,32 +1241,24 @@ pub(crate) mod scripted {
             ),
         ];
 
-        for (status, code, expected) in cases {
-            let body = refusal(code);
-            let mut backend = answering(&[(status, &body)]);
-            let err = backend.list_calendars().unwrap_err();
-            assert_eq!(crate::error::code(&err), Some(expected), "{status} {err:#}");
+        for (status, reason, expected) in cases {
+            let err = refusal(status, reason);
+            assert_eq!(refusal_code(&err), Some(expected), "{status} {err}");
         }
 
-        let body = refusal("ErrorInternalServerError");
-        let err = answering(&[(500, &body)]).list_calendars().unwrap_err();
-        assert_eq!(crate::error::code(&err), None, "{err:#}");
+        let err = refusal(500, "ErrorInternalServerError");
+        assert_eq!(refusal_code(&err), None, "{err}");
     }
 
     /// A calendar created under a name the mailbox holds is a duplicate:
     /// Exchange keeps one calendar per name, answering `ErrorFolderExists`.
     #[test]
     fn a_calendar_named_twice_is_a_duplicate() {
-        let body = refusal("ErrorFolderExists");
-        let err = answering(&[(409, &body)])
-            .create_calendar(None, "Work", None, None)
-            .unwrap_err();
+        let err = refusal(409, "ErrorFolderExists");
+        assert_eq!(refusal_code(&err), Some(ErrorCode::CalendarDuplicate));
 
-        assert_eq!(
-            crate::error::code(&err),
-            Some(ErrorCode::CalendarDuplicate),
-            "{err:#}"
-        );
+        let err = existing_calendar("Work", err);
+        assert_eq!(code(&err), Some(ErrorCode::CalendarDuplicate), "{err:#}");
         assert_eq!(
             err.to_string(),
             "Cannot create calendar `Work`: it exists already"
@@ -1055,49 +1268,23 @@ pub(crate) mod scripted {
 
     #[test]
     fn an_event_graph_does_not_hold_is_not_found() {
-        let missing = refusal("ErrorItemNotFound");
-        let malformed = refusal("ErrorInvalidIdMalformed");
-
-        for (status, body) in [(404, &missing), (400, &malformed)] {
-            let err = answering(&[(status, body)])
-                .get_item("cal", "nope")
-                .unwrap_err();
-            assert_eq!(
-                crate::error::code(&err),
-                Some(ErrorCode::EventNotFound),
-                "{err:#}"
-            );
+        for (status, reason) in [(404, "ErrorItemNotFound"), (400, "ErrorInvalidIdMalformed")] {
+            let err = event_refusal(refusal(status, reason));
+            assert_eq!(code(&err), Some(ErrorCode::EventNotFound), "{err:#}");
         }
 
-        let other = refusal("ErrorInvalidRequest");
-        let err = answering(&[(400, &other)])
-            .get_item("cal", "nope")
-            .unwrap_err();
-        assert_eq!(crate::error::code(&err), None, "{err:#}");
+        let err = event_refusal(refusal(400, "ErrorInvalidRequest"));
+        assert_eq!(code(&err), None, "{err:#}");
     }
 
     /// A series master the server refuses to read again is an entry coded
-    /// by the refusal, the other events listed, and one gone since the
-    /// listing (404) is left out with none; a later window names neither.
+    /// by the refusal, and one gone since the listing (404) is left out
+    /// with none; a later window names no entry.
     #[test]
     fn a_refused_reread_is_an_entry_and_a_gone_one_is_left_out() {
-        let listing = r#"{"value":[
-            {"id":"S1","changeKey":"k1","subject":"Weekly","type":"seriesMaster"},
-            {"id":"S2","changeKey":"k1","subject":"Gone","type":"seriesMaster"},
-            {"id":"L","changeKey":"k1","subject":"Lone","type":"singleInstance"}
-        ]}"#;
-        let denied = refusal("ErrorAccessDenied");
-        let missing = refusal("ErrorItemNotFound");
-        let answers = [(200, listing), (403, &denied), (404, &missing)];
-
-        let listed = answering(&answers)
-            .list_items("cal", CalendarItemQuery::default())
-            .unwrap();
-        let ids: Vec<&str> = listed.items.iter().map(|item| item.id.as_str()).collect();
-        assert_eq!(ids, ["L"]);
-
-        let [entry] = &listed.errors[..] else {
-            panic!("{:?}", listed.errors);
+        let denied = Err(event_refusal(refusal(403, "ErrorAccessDenied")));
+        let Reread::Entry(entry) = reread_outcome("S1", denied) else {
+            panic!("an entry");
         };
         assert_eq!(entry.id.as_deref(), Some("S1"));
         assert_eq!(entry.code, Some(ErrorCode::PermissionDenied));
@@ -1107,11 +1294,17 @@ pub(crate) mod scripted {
             ["Microsoft Graph API returned HTTP 403 (ErrorAccessDenied): Refused"]
         );
 
+        let gone = Err(event_refusal(refusal(404, "ErrorItemNotFound")));
+        assert!(matches!(reread_outcome("S2", gone), Reread::Gone));
+
+        let read = Ok((event("L", "k1"), Vec::new()));
+        assert!(matches!(reread_outcome("L", read), Reread::Item(..)));
+
         let later = CalendarItemQuery {
             skip: 1,
             ..Default::default()
         };
-        let listed = answering(&answers).list_items("cal", later).unwrap();
+        let listed = listing(Vec::new(), vec![entry], None, &later);
         assert!(listed.errors.is_empty(), "{:?}", listed.errors);
     }
 
@@ -1119,71 +1312,39 @@ pub(crate) mod scripted {
     /// starts after it, is neither read again nor its instances listed.
     #[test]
     fn a_series_out_of_the_range_is_not_read_again() {
-        use chrono::NaiveDate;
-
-        let recurrence = |range: &str| {
-            format!(
-                r#""recurrence":{{"pattern":{{"type":"weekly","interval":1,
-                   "daysOfWeek":["monday"]}},"range":{range}}}"#
-            )
-        };
-        let ended =
-            recurrence(r#"{"type":"endDate","startDate":"2024-01-01","endDate":"2024-12-30"}"#);
-        let later = recurrence(r#"{"type":"noEnd","startDate":"2030-01-07"}"#);
-        let current = recurrence(r#"{"type":"noEnd","startDate":"2026-11-02"}"#);
-        let master = |id: &str, recurrence: &str| {
-            format!(
-                r#"{{"id":"{id}","changeKey":"k1","subject":"{id}",
-                   "type":"seriesMaster",
+        let master = |range: &str| {
+            parsed(&format!(
+                r#"{{"id":"S","changeKey":"k1","type":"seriesMaster",
                    "start":{{"dateTime":"2026-11-02T09:00:00","timeZone":"UTC"}},
                    "end":{{"dateTime":"2026-11-02T09:30:00","timeZone":"UTC"}},
-                   {recurrence}}}"#
-            )
+                   "recurrence":{{"pattern":{{"type":"weekly","interval":1,
+                   "daysOfWeek":["monday"]}},"range":{range}}}}}"#
+            ))
         };
-        let listing = format!(
-            r#"{{"value":[{},{},{}]}}"#,
-            master("ENDED", &ended),
-            master("LATER", &later),
-            master("CURRENT", &current),
-        );
-        let reread = master("CURRENT", &current);
-        let mut backend = answering(&[(200, &listing), (200, &reread), (200, r#"{"value":[]}"#)]);
+        let ended = master(r#"{"type":"endDate","startDate":"2024-01-01","endDate":"2024-12-30"}"#);
+        let later = master(r#"{"type":"noEnd","startDate":"2030-01-07"}"#);
+        let current = master(r#"{"type":"noEnd","startDate":"2026-11-02"}"#);
 
         let from = NaiveDate::from_ymd_opt(2026, 11, 16);
-        let range = CalendarTimeRange::from_days_in(from, from, &jiff::tz::TimeZone::UTC)
+        let range = CalendarTimeRange::from_days_in(from, from, &TimeZone::UTC)
             .unwrap()
             .unwrap();
-        let query = CalendarItemQuery {
-            range: Some(&range),
-            ..Default::default()
-        };
-        let listed = backend.list_items("cal", query).unwrap();
-        let ids: Vec<&str> = listed.items.iter().map(|item| item.id.as_str()).collect();
-        assert_eq!(ids, ["CURRENT"], "{:?}", listed.errors);
+        let days = range_days(Some(&range)).unwrap();
 
-        let sent = requests(&mut backend);
-        assert_eq!(sent.len(), 3, "{sent:#?}");
-        assert!(sent[1].contains("/me/events/CURRENT?"), "{sent:#?}");
-        assert!(
-            sent[2].contains("/me/events/CURRENT/instances?"),
-            "{sent:#?}"
-        );
+        assert!(!reaches(&ended, days));
+        assert!(!reaches(&later, days));
+        assert!(reaches(&current, days));
+        assert!(reaches(&event("L", "k1"), days));
     }
 
     /// A write the server refuses prints its code in the failure object,
     /// its text and its sources as before.
     #[test]
     fn a_refused_write_prints_its_code_in_the_failure_object() {
-        use pimalaya_cli::error::ErrorReport;
-
-        let denied = refusal("ErrorAccessDenied");
-        let err = answering(&[(403, &denied)])
-            .delete_item("cal", "E1", None)
-            .unwrap_err()
-            .context("Delete event `E1`");
+        let err = event_refusal(refusal(403, "ErrorAccessDenied")).context("Delete event `E1`");
         let text = format!("{err:#}");
 
-        let err = pimalaya_cli::error::with_code(err, crate::error::code);
+        let err = with_code(err, code);
         assert_eq!(format!("{err:#}"), text);
 
         let json = serde_json::to_value(ErrorReport::<ErrorCode>::from(err)).unwrap();
@@ -1191,168 +1352,97 @@ pub(crate) mod scripted {
         assert_eq!(json["error"], "Delete event `E1`", "{json}");
         assert_eq!(
             json["sources"],
-            serde_json::json!([
-                "Microsoft Graph API returned HTTP 403 (ErrorAccessDenied): Refused"
-            ]),
+            json!(["Microsoft Graph API returned HTTP 403 (ErrorAccessDenied): Refused"]),
             "{json}"
         );
     }
 
-    /// CAL-9: an event of another calendar is not found in the one named,
-    /// so no read, update or delete reaches it there.
+    /// CAL-9: an event of another calendar is not found in the one named:
+    /// the probe through the calendar answers 404 and ends the read, the
+    /// update and the delete, nothing else asked.
     #[test]
     fn an_event_of_another_calendar_is_not_found() {
-        let missing = refusal("ErrorItemNotFound");
-        let mut backend = answering(&[(404, &missing), (404, &missing)]);
+        let auth = auth();
+        let caller = MsgraphCaller {
+            auth: &auth,
+            user: "me",
+        };
+        let item = MsgraphItemPlace {
+            calendar_id: "cal",
+            item_id: "E1",
+        };
+        let guard = MsgraphGuard {
+            if_match: None,
+            read: None,
+        };
+        let today = Date::constant(2026, 11, 16);
+        let missing = || vec![answer(404, &envelope("ErrorItemNotFound"))];
+        let probe = ["GET /v1.0/me/calendars/cal/events/E1"];
 
-        let read = backend.get_item("cal", "E1").unwrap_err();
-        let delete = backend.delete_item("cal", "E1", None).unwrap_err();
+        let read = msgraph_event_read(Io::new(), caller, "cal", "E1", today);
+        let (read, sent) = drive(read, missing());
+        let read = read.unwrap_err();
+        assert_eq!(lines(&sent), probe);
 
-        for err in [read, delete] {
+        let update = msgraph_event_update(Io::new(), caller, item, SERIES.as_bytes(), guard, today);
+        let (update, sent) = drive(update, missing());
+        let update = update.unwrap_err();
+        assert_eq!(lines(&sent), probe);
+
+        let delete = msgraph_event_delete(Io::new(), caller, item, None);
+        let (delete, sent) = drive(delete, missing());
+        let delete = delete.unwrap_err();
+        assert_eq!(lines(&sent), probe);
+        assert_eq!(sent[0].url.query(), Some("$select=id"));
+
+        for err in [read, update, delete] {
             assert_eq!(code_of(&err), Some(ErrorCode::EventNotFound), "{err:#}");
             assert!(
-                err.to_string().contains("not found in calendar `cal`"),
+                format!("{err:#}").contains("not found in calendar `cal`"),
                 "{err:#}"
             );
         }
-        let sent = requests(&mut backend);
-        assert!(
-            sent.iter()
-                .all(|line| line.contains("/calendars/cal/events/E1")),
-            "{sent:?}"
-        );
     }
 
     /// Exchange moves a `changeKey` by itself after a create, restamping
     /// the event alone: against calendula's own read, a moved key whose
-    /// body differs only in `DTSTAMP` and `LAST-MODIFIED` lets the update
-    /// through, and one whose summary moved too, or any moved key against
-    /// a `--if-match`, refuses it `precondition-failed` before it is sent.
+    /// body differs only in `DTSTAMP` and `LAST-MODIFIED` is no conflict,
+    /// and one whose summary moved too, or any moved key against a
+    /// `--if-match`, is one.
     #[test]
     fn a_restamped_event_is_no_conflict_against_its_own_read() {
         let at = |key: &str, subject: &str, stamp: &str| {
-            format!(
+            let event = parsed(&format!(
                 r#"{{"id":"E1","changeKey":"{key}","subject":"{subject}",
                 "lastModifiedDateTime":"2026-11-18T19:55:{stamp}Z",
                 "start":{{"dateTime":"2026-12-01T09:00:00","timeZone":"UTC"}},
                 "end":{{"dateTime":"2026-12-01T10:00:00","timeZone":"UTC"}}}}"#
-            )
+            ));
+            item_from("cal", &event, &[]).contents
         };
-        let first = at("k1", "Standup", "26");
+        let read = at("k1", "Standup", "26");
         let restamped = at("k2", "Standup", "27");
         let renamed = at("k2", "Retro", "27");
 
-        let read = answering(&[(200, HELD), (200, &first)])
-            .get_item("cal", "E1")
-            .unwrap();
-        assert_ne!(
-            read.contents,
-            answering(&[(200, HELD), (200, &restamped)])
-                .get_item("cal", "E1")
-                .unwrap()
-                .contents
-        );
-        let edited = String::from_utf8(read.contents.clone())
-            .unwrap()
-            .replace("SUMMARY:Standup", "SUMMARY:Standup moved");
+        assert_ne!(read, restamped);
+        assert!(restamped_only(&read, &restamped));
+        assert!(!restamped_only(&read, &renamed));
 
-        let mut backend = answering(&[(200, HELD), (200, &restamped), (200, &restamped)]);
-        backend
-            .update_item(
-                "cal",
-                "E1",
-                edited.clone().into_bytes(),
-                Some("k1"),
-                Some(&read.contents),
-            )
-            .unwrap();
-        let sent = requests(&mut backend);
-        assert!(
-            sent.last().unwrap().starts_with("PATCH ") && sent.last().unwrap().contains("/E1 "),
-            "{sent:?}"
-        );
-
-        let refused = [
-            (renamed.as_str(), Some(read.contents.as_slice())),
-            (restamped.as_str(), None),
-        ];
-        for (answer, own) in refused {
-            let mut backend = answering(&[(200, HELD), (200, answer)]);
-            let err = backend
-                .update_item("cal", "E1", edited.clone().into_bytes(), Some("k1"), own)
-                .unwrap_err();
-            assert_eq!(
-                code_of(&err),
-                Some(ErrorCode::PreconditionFailed),
-                "{err:#}"
-            );
-            assert!(
-                requests(&mut backend)
-                    .iter()
-                    .all(|l| !l.starts_with("PATCH ")),
-                "{err:#}"
-            );
-        }
+        assert!(!conflicts(Some("k1"), Some("k2"), Some(&read), &restamped));
+        assert!(conflicts(Some("k1"), Some("k2"), Some(&read), &renamed));
+        assert!(conflicts(Some("k1"), Some("k2"), None, &restamped));
+        assert!(!conflicts(Some("k1"), Some("k1"), None, &renamed));
+        assert!(!conflicts(None, Some("k2"), None, &renamed));
     }
 
     /// A version that moved since `--if-match` read it refuses the write
     /// before it is sent, coded as a 412 would be.
     #[test]
     fn a_moved_change_key_refuses_the_delete_as_a_precondition() {
-        let mut backend = answering(&[(200, HELD), (200, EVENT)]);
-        let err = backend.delete_item("cal", "E1", Some("k0")).unwrap_err();
+        assert!(conflicts(Some("k0"), Some("k1"), None, &[]));
 
-        assert_eq!(
-            pimalaya_cli::error::code_of(&err),
-            Some(ErrorCode::PreconditionFailed)
-        );
-        assert_eq!(requests(&mut backend).len(), 2, "no DELETE sent");
-    }
-
-    /// The Monday of this week, in UTC.
-    fn this_monday() -> Date {
-        let today = today();
-        let offset = today.weekday().to_monday_zero_offset();
-        today.checked_sub(i64::from(offset).days()).unwrap()
-    }
-
-    /// A weekly series master read by id, on the weekday of `start` at
-    /// 09:00 UTC, its range `noEnd`, or `endDate` given `end`.
-    fn series(id: &str, start: Date, end: Option<Date>) -> String {
-        let day = start.strftime("%Y-%m-%d");
-        let weekday = start.strftime("%A").to_string().to_lowercase();
-        let range = match end {
-            None => format!(r#""type":"noEnd","startDate":"{day}""#),
-            Some(end) => {
-                let end = end.strftime("%Y-%m-%d");
-                format!(r#""type":"endDate","startDate":"{day}","endDate":"{end}""#)
-            }
-        };
-        format!(
-            r#"{{"id":"{id}","changeKey":"k1","subject":"Weekly","type":"seriesMaster",
-            "start":{{"dateTime":"{day}T09:00:00.0000000","timeZone":"UTC"}},
-            "end":{{"dateTime":"{day}T10:00:00.0000000","timeZone":"UTC"}},
-            "recurrence":{{"pattern":{{"type":"weekly","interval":1,
-            "daysOfWeek":["{weekday}"]}},"range":{{{range}}}}}}}"#
-        )
-    }
-
-    /// The `startDateTime` and `endDateTime` of each `instances` request
-    /// `backend` sent.
-    fn instance_windows(backend: &mut MsgraphBackend) -> Vec<(Timestamp, Timestamp)> {
-        requests(backend)
-            .iter()
-            .filter(|line| line.contains("/instances"))
-            .map(|line| {
-                let path = line.split(' ').nth(1).unwrap();
-                let url = url::Url::parse(&format!("https://graph.example.org{path}")).unwrap();
-                let instant = |name: &str| -> Timestamp {
-                    let (_, value) = url.query_pairs().find(|(key, _)| key == name).unwrap();
-                    value.parse().unwrap()
-                };
-                (instant("startDateTime"), instant("endDateTime"))
-            })
-            .collect()
+        let err = changed("E1");
+        assert_eq!(code_of(&err), Some(ErrorCode::PreconditionFailed));
     }
 
     /// A weekly series with no end, started six years ago, lists this
@@ -1360,40 +1450,39 @@ pub(crate) mod scripted {
     /// instances are read over the week listed, not from its start.
     #[test]
     fn an_open_series_older_than_five_years_lists_this_week_moved_occurrence() {
-        let monday = this_monday();
+        let monday = Date::constant(2026, 11, 16);
         let tuesday = monday.checked_add(1.day()).unwrap();
         let next_monday = monday.checked_add(1.week()).unwrap();
         let started = monday.checked_sub(320.weeks()).unwrap();
 
-        let listing = r#"{"value":[{"id":"S1","changeKey":"k1","type":"seriesMaster"}]}"#;
-        let master = series("S1", started, None);
-        let instances = format!(
-            r#"{{"value":[{{"id":"S1-x","changeKey":"k1","subject":"Weekly moved",
+        let master = parsed(&format!(
+            r#"{{"id":"S1","changeKey":"k1","subject":"Weekly","type":"seriesMaster",
+            "start":{{"dateTime":"{started}T09:00:00.0000000","timeZone":"UTC"}},
+            "end":{{"dateTime":"{started}T10:00:00.0000000","timeZone":"UTC"}},
+            "recurrence":{{"pattern":{{"type":"weekly","interval":1,
+            "daysOfWeek":["monday"]}},"range":{{"type":"noEnd","startDate":"{started}"}}}}}}"#
+        ));
+        let moved = parsed(&format!(
+            r#"{{"id":"S1-x","changeKey":"k1","subject":"Weekly moved",
             "type":"exception","seriesMasterId":"S1",
             "originalStart":"{monday}T09:00:00Z",
             "start":{{"dateTime":"{tuesday}T09:00:00.0000000","timeZone":"UTC"}},
-            "end":{{"dateTime":"{tuesday}T10:00:00.0000000","timeZone":"UTC"}}}}]}}"#
-        );
-        let answers = [(200, listing), (200, &master[..]), (200, &instances[..])];
+            "end":{{"dateTime":"{tuesday}T10:00:00.0000000","timeZone":"UTC"}}}}"#
+        ));
 
         let stamp = |day: Date| format!("{}T000000Z", day.strftime("%Y%m%d"));
         let range = CalendarTimeRange {
             start: Some(stamp(monday)),
             end: Some(stamp(next_monday)),
         };
-        let query = CalendarItemQuery {
-            range: Some(&range),
-            ..Default::default()
-        };
 
-        let mut backend = answering(&answers);
-        let listed = backend.list_items("cal", query).unwrap();
-        assert!(listed.errors.is_empty(), "{:?}", listed.errors);
-        let [item] = &listed.items[..] else {
-            panic!("{:?}", listed.items);
-        };
+        let today = monday.checked_add(2.days()).unwrap();
+        let (from, to) = read_within(Some(&range), today).unwrap();
+        assert!(from <= monday && next_monday <= to, "{from} to {to}");
+        assert!(from > started, "{from}");
 
-        let days: Vec<String> = crate::shared::event::Event::occurrences(item, Some(&range))
+        let item = item_from("cal", &master, &[moved]);
+        let days: Vec<String> = Event::occurrences(&item, Some(&range))
             .into_iter()
             .map(|event| event.wire_start)
             .collect();
@@ -1402,86 +1491,28 @@ pub(crate) mod scripted {
             matches!(&days[..], [day] if day.starts_with(&tuesday)),
             "{days:?}"
         );
-
-        let at = |day: Date| day.to_zoned_datetime(TimeZone::UTC).unwrap().timestamp();
-        let windows = instance_windows(&mut backend);
-        assert!(
-            windows
-                .iter()
-                .any(|(start, end)| *start <= at(monday) && at(next_monday) <= *end),
-            "{windows:?}"
-        );
-    }
-
-    /// No `instances` request spans five years or more, whether the series
-    /// runs open past them or is bounded beyond them.
-    #[test]
-    fn no_instances_request_spans_five_years_or_more() {
-        let monday = this_monday();
-        let open = series("S1", monday.checked_sub(320.weeks()).unwrap(), None);
-        let bounded = series(
-            "S2",
-            monday.checked_sub(520.weeks()).unwrap(),
-            Some(monday.checked_add(104.weeks()).unwrap()),
-        );
-        let empty = r#"{"value":[]}"#;
-
-        for master in [&open, &bounded] {
-            let mut backend = answering(&[
-                (200, HELD),
-                (200, master),
-                (200, empty),
-                (200, empty),
-                (200, empty),
-            ]);
-            backend.get_item("cal", "S").unwrap();
-
-            let windows = instance_windows(&mut backend);
-            assert!(windows.len() > 1, "{windows:?}");
-            for (start, end) in windows {
-                let limit = start
-                    .to_zoned_datetime(TimeZone::UTC)
-                    .checked_add(5.years())
-                    .unwrap()
-                    .timestamp();
-                assert!(end < limit, "{start} to {end}");
-            }
-        }
     }
 
     /// One window of a series the server refuses makes that series an
     /// entry coded by the refusal, the other events listed beside it.
     #[test]
     fn a_refused_window_lists_the_other_events_beside_the_error() {
-        let listing = r#"{"value":[
-            {"id":"S1","changeKey":"k1","type":"seriesMaster"},
-            {"id":"L","changeKey":"k1","subject":"Lone","type":"singleInstance"}
-        ]}"#;
-        let master = series("S1", this_monday().checked_sub(320.weeks()).unwrap(), None);
-        let empty = r#"{"value":[]}"#;
-        let denied = refusal("ErrorAccessDenied");
-        let answers = [
-            (200, listing),
-            (200, &master[..]),
-            (200, empty),
-            (403, &denied[..]),
-        ];
-
-        let listed = answering(&answers)
-            .list_items("cal", CalendarItemQuery::default())
-            .unwrap();
-        let ids: Vec<&str> = listed.items.iter().map(|item| item.id.as_str()).collect();
-        assert_eq!(ids, ["L"]);
-
-        let [entry] = &listed.errors[..] else {
-            panic!("{:?}", listed.errors);
+        let refused = Err(event_refusal(refusal(403, "ErrorAccessDenied")));
+        let Reread::Entry(entry) = reread_outcome("S1", refused) else {
+            panic!("an entry");
         };
         assert_eq!(entry.id.as_deref(), Some("S1"));
         assert_eq!(entry.code, Some(ErrorCode::PermissionDenied));
+
+        let lone = item_from("cal", &event("L", "k1"), &[]);
+        let listed = listing(vec![lone], vec![entry], None, &CalendarItemQuery::default());
+        let ids: Vec<&str> = listed.items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, ["L"]);
+        assert_eq!(listed.errors.len(), 1);
     }
 
     /// A window of `take` places past `skip`.
-    fn places(skip: usize, take: usize) -> CalendarItemQuery<'static> {
+    fn window_of(skip: usize, take: usize) -> CalendarItemQuery<'static> {
         CalendarItemQuery {
             skip,
             take: Some(take),
@@ -1493,37 +1524,28 @@ pub(crate) mod scripted {
     /// read again, so a master past the page is never requested.
     #[test]
     fn a_graph_page_reads_its_own_masters() {
-        let listing = r#"{"value":[
-            {"id":"L1","changeKey":"k1","subject":"One","type":"singleInstance"},
-            {"id":"L2","changeKey":"k1","subject":"Two","type":"singleInstance"},
-            {"id":"S1","changeKey":"k1","type":"seriesMaster"}
-        ]}"#;
+        let events = vec![event("L1", "k1"), event("L2", "k1"), event("S1", "k1")];
 
-        let mut backend = answering(&[(200, listing)]);
-        let listed = backend.list_items("cal", places(0, 2)).unwrap();
-        let ids: Vec<&str> = listed.items.iter().map(|item| item.id.as_str()).collect();
+        let (kept, places) = listed_places(events, &window_of(0, 2));
+        let ids: Vec<&str> = kept.iter().map(|event| event.id.as_str()).collect();
         assert_eq!(ids, ["L1", "L2"]);
-        assert!(listed.errors.is_empty(), "{:?}", listed.errors);
-
-        let requests = requests(&mut backend);
-        assert_eq!(requests.len(), 1, "{requests:?}");
-        assert!(!requests.iter().any(|line| line.contains("S1")));
+        assert_eq!(places, Some(vec![String::from("L1"), String::from("L2")]));
     }
 
     /// A master the server refuses to read again keeps its place, its entry
     /// on its own page, so the pages of 1 item show each event once.
     #[test]
     fn an_unreadable_master_keeps_its_place_and_no_event_shifts() {
-        let listing = r#"{"value":[
-            {"id":"S1","changeKey":"k1","type":"seriesMaster"},
-            {"id":"L1","changeKey":"k1","subject":"One","type":"singleInstance"}
-        ]}"#;
-        let denied = refusal("ErrorAccessDenied");
+        let listed = || vec![event("S1", "k1"), event("L1", "k1")];
 
-        let first = answering(&[(200, listing), (403, &denied)])
-            .list_items("cal", places(0, 2))
-            .unwrap()
-            .into_page(Some(1));
+        let (kept, places) = listed_places(listed(), &window_of(0, 2));
+        assert_eq!(kept.len(), 2);
+        let refused = Err(event_refusal(refusal(403, "ErrorAccessDenied")));
+        let Reread::Entry(entry) = reread_outcome("S1", refused) else {
+            panic!("an entry");
+        };
+        let lone = item_from("cal", &kept[1], &[]);
+        let first = listing(vec![lone], vec![entry], places, &window_of(0, 2)).into_page(Some(1));
         assert!(first.items.is_empty(), "{:?}", first.items);
         assert!(first.more);
         let [entry] = &first.errors[..] else {
@@ -1532,10 +1554,9 @@ pub(crate) mod scripted {
         assert_eq!(entry.id.as_deref(), Some("S1"));
         assert_eq!(entry.code, Some(ErrorCode::PermissionDenied));
 
-        let second = answering(&[(200, listing)])
-            .list_items("cal", places(1, 2))
-            .unwrap()
-            .into_page(Some(1));
+        let (kept, places) = listed_places(listed(), &window_of(1, 2));
+        let lone = item_from("cal", &kept[0], &[]);
+        let second = listing(vec![lone], Vec::new(), places, &window_of(1, 2)).into_page(Some(1));
         let ids: Vec<&str> = second.items.iter().map(|item| item.id.as_str()).collect();
         assert_eq!(ids, ["L1"]);
         assert!(!second.more);

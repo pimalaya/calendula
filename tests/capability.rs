@@ -15,6 +15,8 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+use tempfile::TempDir;
+
 #[cfg(any(
     feature = "vdir",
     feature = "caldav",
@@ -23,7 +25,9 @@ use std::{
     feature = "msgraph"
 ))]
 use serde_json::Value;
-use tempfile::TempDir;
+
+#[cfg(all(feature = "vdir", feature = "pimdir"))]
+use serde_json::json;
 
 /// Writes the default account `test`, made of `lines`, and returns the
 /// path of its configuration.
@@ -364,7 +368,7 @@ fn account_capability_names_the_backend_each_capability_resolves_to() {
         assert_eq!(row["backend"], "vdir", "{row}");
     }
 
-    let full = serde_json::json!({
+    let full = json!({
         "name": "calendar.list",
         "backend": "vdir",
         "level": "full",

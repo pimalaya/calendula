@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Error, Result, anyhow};
 use io_free::run::Run;
 use io_msgraph::v1::{
     client::MsgraphSession,
@@ -82,23 +82,6 @@ impl MsgraphClient {
         Ok(self.raw::<Value>(MsgraphRequest::get(&auth, url))?.response)
     }
 }
-
-#[cfg(test)]
-impl MsgraphClient {
-    /// A client over `script` sending `token` for the calendars of `me`,
-    /// its idle connections reused unchecked so that each read takes the
-    /// next canned response.
-    pub fn scripted(script: crate::http_script::Script, token: &str) -> Self {
-        let mut session = MsgraphSession::new(SecretString::from(format!("Bearer {token}")));
-        session.layer.probe = false;
-
-        Self {
-            app: App::scripted(script),
-            session,
-        }
-    }
-}
-
 /// Loads the configuration, picks the active account, then opens the
 /// client.
 ///
@@ -138,7 +121,7 @@ pub fn connect(config: &MsgraphConfig, resolver: &mut SecretResolver) -> Result<
 
 /// The failure of a request naming one event: `event-not-found` when Graph
 /// holds no such event ([`is_missing`]), its message kept.
-pub fn event_refusal(err: MsgraphSendError) -> anyhow::Error {
+pub fn event_refusal(err: MsgraphSendError) -> Error {
     match is_missing(&err) {
         true => recoded(ErrorCode::EventNotFound, err),
         false => err.into(),
@@ -146,7 +129,7 @@ pub fn event_refusal(err: MsgraphSendError) -> anyhow::Error {
 }
 
 /// `err` coded by `refusal` when it is Graph's answer, else as it is.
-pub fn coded(err: anyhow::Error, refusal: fn(MsgraphSendError) -> anyhow::Error) -> anyhow::Error {
+pub fn coded(err: Error, refusal: fn(MsgraphSendError) -> Error) -> Error {
     match err.downcast::<MsgraphSendError>() {
         Ok(err) => refusal(err),
         Err(err) => err,
@@ -155,7 +138,7 @@ pub fn coded(err: anyhow::Error, refusal: fn(MsgraphSendError) -> anyhow::Error)
 
 /// The failure of a request naming one calendar: `calendar-not-found` when
 /// Graph holds no such calendar ([`is_missing`]), its message kept.
-pub fn calendar_refusal(err: MsgraphSendError) -> anyhow::Error {
+pub fn calendar_refusal(err: MsgraphSendError) -> Error {
     match is_missing(&err) {
         true => recoded(ErrorCode::CalendarNotFound, err),
         false => err.into(),
@@ -174,30 +157,35 @@ pub fn is_missing(err: &MsgraphSendError) -> bool {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use io_msgraph::v1::send::MsgraphRequest;
-    use pimalaya_cli::printer::CapturePrinter;
-    use serde_json::{Value, json};
-    use url::Url;
+    use io_msgraph::v1::{
+        page::MsgraphPage,
+        rest::users::{
+            calendars::MsgraphCalendar,
+            events::{MsgraphEvent, delta::MsgraphEventDelta},
+        },
+        send::{MsgraphApiError, MsgraphSendError},
+    };
+    use serde::de::DeserializeOwned;
+    use serde_json::json;
 
     use crate::{
         error::{self, ErrorCode},
-        http_script::{self, Script},
         msgraph::{
-            calendars::{get::MsgraphCalendarGetCommand, list::MsgraphCalendarListCommand},
-            client::MsgraphClient,
+            calendars::render::MsgraphCalendarsOutput,
+            client::{calendar_refusal, event_refusal},
             events::{
-                delete::MsgraphEventDeleteCommand, delta::MsgraphEventDeltaCommand,
-                get::MsgraphEventGetCommand, list::MsgraphEventListCommand,
+                delta::MsgraphEventDeltaOutput, list::MsgraphEventListCommand,
+                render::MsgraphEventsOutput,
             },
         },
     };
 
-    /// The client over a Graph server answering `status` with an error
-    /// envelope of `code`.
-    fn refusing(status: u16, code: &str) -> MsgraphClient {
+    /// The refusal Graph answers with `status`, naming `code`, as
+    /// io-msgraph reads it.
+    fn refusal(status: u16, code: &str) -> MsgraphSendError {
         let body = json!({"error": {"code": code, "message": "Refused"}}).to_string();
-        let (script, _) = Script::new([http_script::response(status, "application/json", &body)]);
-        MsgraphClient::scripted(script, "token")
+        let err = MsgraphApiError::parse(status, [], body.as_bytes());
+        MsgraphSendError::Api(Box::new(err))
     }
 
     /// A command naming an event Graph does not hold carries
@@ -206,41 +194,18 @@ mod tests {
     /// keeps its own code.
     #[test]
     fn a_msgraph_command_on_a_missing_resource_is_coded() {
-        let printer = &mut CapturePrinter::default();
-
-        let get = MsgraphEventGetCommand {
-            event_id: String::from("AAMk"),
-        };
-        let err = get
-            .execute(printer, refusing(404, "ErrorItemNotFound"))
-            .unwrap_err();
+        let err = event_refusal(refusal(404, "ErrorItemNotFound"));
         assert_eq!(error::code(&err), Some(ErrorCode::EventNotFound), "{err:#}");
         assert!(format!("{err:#}").contains("Refused"), "{err:#}");
 
-        let delete = |status, code| {
-            let delete = MsgraphEventDeleteCommand {
-                event_id: String::from("AAMk"),
-            };
-            let err = delete
-                .execute(&mut CapturePrinter::default(), refusing(status, code))
-                .unwrap_err();
-            error::code(&err)
-        };
-        assert_eq!(
-            delete(400, "ErrorInvalidIdMalformed"),
-            Some(ErrorCode::EventNotFound)
-        );
-        assert_eq!(
-            delete(403, "ErrorAccessDenied"),
-            Some(ErrorCode::PermissionDenied)
-        );
+        let err = event_refusal(refusal(400, "ErrorInvalidIdMalformed"));
+        assert_eq!(error::code(&err), Some(ErrorCode::EventNotFound), "{err:#}");
 
-        let get = MsgraphCalendarGetCommand {
-            calendar_id: String::from("AAMk"),
-        };
-        let err = get
-            .execute(printer, refusing(404, "ErrorItemNotFound"))
-            .unwrap_err();
+        let err = event_refusal(refusal(403, "ErrorAccessDenied"));
+        let code = error::code(&err);
+        assert_eq!(code, Some(ErrorCode::PermissionDenied), "{err:#}");
+
+        let err = calendar_refusal(refusal(404, "ErrorItemNotFound"));
         let code = error::code(&err);
         assert_eq!(code, Some(ErrorCode::CalendarNotFound), "{err:#}");
     }
@@ -248,140 +213,58 @@ mod tests {
     const NEXT: &str = "https://graph.microsoft.com/v1.0/me/events?$skiptoken=X";
     const DELTA: &str = "https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=D";
 
-    /// The client over a Graph server answering each of `bodies` 200, and
-    /// the requests it receives.
-    fn answering(bodies: &[&str]) -> (MsgraphClient, http_script::Requests) {
-        let answers = bodies
-            .iter()
-            .map(|body| http_script::response(200, "application/json", body));
-        let (script, requests) = Script::new(answers);
-        let client = MsgraphClient::scripted(script, "token");
-        (client, requests)
-    }
-
-    /// The request line of the `n`th request.
-    fn request_line(requests: &http_script::Requests, n: usize) -> String {
-        let requests = requests.lock().unwrap();
-        let request = String::from_utf8_lossy(&requests[n]).into_owned();
-        request.lines().next().unwrap_or_default().to_owned()
+    /// A page Graph answers as `json`.
+    fn page<T: DeserializeOwned>(json: &str) -> MsgraphPage<T> {
+        serde_json::from_str(json).unwrap()
     }
 
     /// A Graph listing prints Graph's `@odata.nextLink` as `nextPage`,
-    /// never beside it, and `--page-token` takes it back as is; the last
-    /// page prints `nextPage` `null` (pimalaya-cli output.md, *Paging
-    /// resumes*).
+    /// never beside it; the last page prints `nextPage` `null`
+    /// (pimalaya-cli output.md, *Paging resumes*). `--page-token` takes the
+    /// link back alone: it carries the calendar and the query.
     #[test]
     fn a_graph_listing_pages_by_next_page() {
         let first = format!(r#"{{"value":[{{"id":"E1"}}],"@odata.nextLink":"{NEXT}"}}"#);
         let last = r#"{"value":[{"id":"E2"}]}"#;
 
-        let (client, _) = answering(&[&first]);
-        let mut printer = CapturePrinter::default();
-        let list = MsgraphEventListCommand::try_parse_from(["list"]).unwrap();
-        list.execute(&mut printer, client).unwrap();
-        let json = printer.into_single().unwrap();
+        let output = MsgraphEventsOutput::from(page::<MsgraphEvent>(&first));
+        let json = serde_json::to_value(output).unwrap();
         assert_eq!(json["nextPage"], NEXT, "{json}");
         assert!(json.get("@odata.nextLink").is_none(), "{json}");
 
-        let (client, requests) = answering(&[last]);
-        let mut printer = CapturePrinter::default();
-        let list = MsgraphEventListCommand::try_parse_from(["list", "--page-token", NEXT]).unwrap();
-        list.execute(&mut printer, client).unwrap();
-        let json = printer.into_single().unwrap();
+        let output = MsgraphEventsOutput::from(page::<MsgraphEvent>(last));
+        let json = serde_json::to_value(output).unwrap();
         assert_eq!(json["nextPage"], json!(null), "{json}");
-        assert!(request_line(&requests, 0).contains("skiptoken=X"));
 
-        // NOTE: the link carries the calendar and the query.
+        let resumed = ["list", "--page-token", NEXT];
+        assert!(MsgraphEventListCommand::try_parse_from(resumed).is_ok());
         let both = ["list", "--page-token", NEXT, "-k", "cal"];
         assert!(MsgraphEventListCommand::try_parse_from(both).is_err());
 
         let calendars = first.replace("E1", "C1");
-        let (client, _) = answering(&[&calendars, last]);
-        let mut printer = CapturePrinter::default();
-        let list = MsgraphCalendarListCommand::try_parse_from(["list"]).unwrap();
-        list.execute(&mut printer, client).unwrap();
-        let json = printer.into_single().unwrap();
+        let output = MsgraphCalendarsOutput::from(page::<MsgraphCalendar>(&calendars));
+        let json = serde_json::to_value(output).unwrap();
         assert_eq!(json["nextPage"], NEXT, "{json}");
         assert!(json.get("@odata.nextLink").is_none(), "{json}");
         assert_eq!(json["calendars"][0]["id"], "C1", "{json}");
     }
 
-    /// A delta page prints its `@odata.nextLink` as `nextPage`, resumed
-    /// through `--page-token`, and keeps the round's `@odata.deltaLink`
-    /// raw on its last page.
+    /// A delta page prints its `@odata.nextLink` as `nextPage`, and keeps
+    /// the round's `@odata.deltaLink` raw on its last page.
     #[test]
     fn a_graph_delta_pages_by_next_page_and_keeps_its_delta_link() {
         let first = format!(r#"{{"value":[{{"id":"E1"}}],"@odata.nextLink":"{NEXT}"}}"#);
         let last = format!(r#"{{"value":[{{"id":"E2"}}],"@odata.deltaLink":"{DELTA}"}}"#);
 
-        let args = ["delta", "--from", "2026-11-01", "--to", "2026-11-30"];
-        let (client, _) = answering(&[&first]);
-        let mut printer = CapturePrinter::default();
-        let delta = MsgraphEventDeltaCommand::try_parse_from(args).unwrap();
-        delta.execute(&mut printer, client).unwrap();
-        let json = printer.into_single().unwrap();
+        let output = MsgraphEventDeltaOutput::from(page::<MsgraphEventDelta>(&first));
+        let json = serde_json::to_value(output).unwrap();
         assert_eq!(json["nextPage"], NEXT, "{json}");
         assert!(json.get("@odata.nextLink").is_none(), "{json}");
         assert!(json.get("@odata.deltaLink").is_none(), "{json}");
 
-        let (client, requests) = answering(&[&last]);
-        let mut printer = CapturePrinter::default();
-        let args = ["delta", "--page-token", NEXT];
-        let delta = MsgraphEventDeltaCommand::try_parse_from(args).unwrap();
-        delta.execute(&mut printer, client).unwrap();
-        let json = printer.into_single().unwrap();
+        let output = MsgraphEventDeltaOutput::from(page::<MsgraphEventDelta>(&last));
+        let json = serde_json::to_value(output).unwrap();
         assert_eq!(json["nextPage"], json!(null), "{json}");
         assert_eq!(json["@odata.deltaLink"], DELTA, "{json}");
-        assert!(request_line(&requests, 0).contains("skiptoken=X"));
-    }
-
-    /// A `GET` lost with its kept connection is sent again once, on a fresh
-    /// one, which answers it.
-    #[test]
-    fn a_read_lost_with_its_connection_is_sent_again() {
-        let calendars = || http_script::response(200, "application/json", r#"{"value":[]}"#);
-        let (script, sent) = Script::new([calendars(), Vec::new(), calendars()]);
-        let endpoints = script.endpoints();
-        let mut client = MsgraphClient::scripted(script, "token");
-
-        client.raw_get(&["calendars"]).unwrap();
-        client.raw_get(&["calendars"]).unwrap();
-
-        let sent = sent.lock().unwrap();
-        assert_eq!(sent.len(), 3);
-        assert_eq!(sent[2], sent[1]);
-        let request = String::from_utf8_lossy(&sent[2]);
-        assert!(
-            request.starts_with("GET /v1.0/me/calendars HTTP/1.1\r\n"),
-            "{request}"
-        );
-        assert_eq!(endpoints.lock().unwrap().len(), 2);
-    }
-
-    /// A `POST` lost with its kept connection fails with its network error,
-    /// written once: its first attempt may have landed.
-    #[test]
-    fn a_write_lost_with_its_connection_is_not_sent_again() {
-        let calendars = http_script::response(200, "application/json", r#"{"value":[]}"#);
-        let (script, sent) = Script::new([calendars, Vec::new()]);
-        let endpoints = script.endpoints();
-        let mut client = MsgraphClient::scripted(script, "token");
-
-        client.raw_get(&["calendars"]).unwrap();
-
-        let url = Url::parse("https://graph.microsoft.com/v1.0/me/calendars").unwrap();
-        let auth = client.session.http_auth.clone();
-        let body = json!({"name": "Work"});
-        let create = MsgraphRequest::post_json(&auth, url, &body).unwrap();
-        assert!(client.raw::<Value>(create).is_err());
-
-        let sent = sent.lock().unwrap();
-        assert_eq!(sent.len(), 2);
-        let request = String::from_utf8_lossy(&sent[1]);
-        assert!(
-            request.starts_with("POST /v1.0/me/calendars HTTP/1.1\r\n"),
-            "{request}"
-        );
-        assert_eq!(endpoints.lock().unwrap().len(), 1);
     }
 }

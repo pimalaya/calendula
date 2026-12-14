@@ -10,7 +10,7 @@
 //!
 //! [`CalendarTimeRange`]: crate::shared::item::CalendarTimeRange
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Error, Result, anyhow, bail};
 use ical::component::IcalComponentKind;
 use io_fs::FsError;
 use io_vdir::{
@@ -173,8 +173,7 @@ impl VdirBackend {
                 })
                 .map(|(entry, err)| {
                     let path = entry.path;
-                    let err =
-                        anyhow::Error::from(err).context(format!("Cannot read item file {path}"));
+                    let err = Error::from(err).context(format!("Cannot read item file {path}"));
                     error::unreadable(Some(&entry.id), err)
                 })
                 .collect(),
@@ -300,7 +299,7 @@ fn is_kind(item: &CalendarItem, kind: Option<IcalComponentKind>) -> bool {
 
 /// The failure of an item read: a file located but not read is
 /// `event-unreadable`, its `io::Error` kept in the message.
-fn unreadable(err: VdirClientError) -> anyhow::Error {
+fn unreadable(err: VdirClientError) -> Error {
     match err {
         VdirClientError::ItemGet(VdirItemGetError::Fs(_))
         | VdirClientError::ItemGet(VdirItemGetError::Unreadable(_)) => {
@@ -315,13 +314,16 @@ mod tests {
     use std::fs;
 
     use pimalaya_cli::error::code_of;
+    use tempfile::TempDir;
 
-    use super::*;
-    use crate::error::{ErrorCode, code};
+    use crate::{
+        error::{ErrorCode, code},
+        vdir::backend::*,
+    };
 
     /// A backend over a home holding the calendar `cal` and its one item
     /// `a`.
-    fn backend() -> (tempfile::TempDir, VdirBackend) {
+    fn backend() -> (TempDir, VdirBackend) {
         let home = tempfile::tempdir().unwrap();
         fs::create_dir(home.path().join("cal")).unwrap();
         fs::write(home.path().join("cal").join("a.ics"), "BEGIN:VCALENDAR\r\n").unwrap();

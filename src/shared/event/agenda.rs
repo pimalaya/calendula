@@ -13,8 +13,10 @@
 //! names of the POSIX locale.
 
 use std::{
+    array,
     borrow::Cow,
     collections::BTreeMap,
+    env,
     fmt::{self, Write},
 };
 
@@ -381,7 +383,7 @@ const DAYS_IN_MONTH: [[usize; 13]; 2] = [
 fn time_locale() -> Locale {
     let var = ["LC_ALL", "LC_TIME", "LANG"]
         .iter()
-        .filter_map(|name| std::env::var(name).ok())
+        .filter_map(|name| env::var(name).ok())
         .find(|value| !value.is_empty());
 
     var.map_or(Locale::POSIX, |value| parse_locale(&value))
@@ -406,11 +408,11 @@ impl Names {
     fn new(locale: Locale) -> Self {
         // Any year works: only the names are read. 2023-01-01 is a
         // Sunday, so the weekdays come out Sunday first.
-        let months = std::array::from_fn(|i| {
+        let months = array::from_fn(|i| {
             let date = NaiveDate::from_ymd_opt(2023, i as u32 + 1, 1).unwrap();
             date.format_localized("%B", locale).to_string()
         });
-        let weekdays = std::array::from_fn(|i| {
+        let weekdays = array::from_fn(|i| {
             let date = NaiveDate::from_ymd_opt(2023, 1, i as u32 + 1).unwrap();
             let abbr = date.format_localized("%a", locale).to_string();
             cut_to_width(&abbr, 2)
@@ -1157,7 +1159,7 @@ mod tests {
     use chrono::NaiveDate;
     use serde_json::to_string;
 
-    use super::*;
+    use crate::shared::event::agenda::*;
     use crate::shared::item::CalendarItem;
 
     fn instant(hour: u32) -> NaiveDateTime {

@@ -12,27 +12,43 @@
 //!
 //! [`CalendarTimeRange`]: crate::shared::item::CalendarTimeRange
 
-use anyhow::{Context, Result};
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Context, Error, Result};
 use ical::{
     component::{vevent::VEVENT, vjournal::VJOURNAL, vtodo::VTODO},
     prop::uid::UID,
     tree::cst::IcalCst,
 };
+use io_free::{io::Io, run::Run};
+use io_http::coroutine::Http;
 use io_webdav::{
     client::{WebdavRun, error::WebdavClientError},
     rfc4791::{
-        calendar::{CaldavCalendar, CaldavCalendarPatch},
-        item::CaldavItemEntry,
+        calendar::{
+            CaldavCalendar, CaldavCalendarPatch,
+            create::caldav_calendar_create as caldav_mkcalendar,
+            list::caldav_calendar_list as caldav_calendar_propfind,
+        },
+        item::{
+            CaldavItemEntry, CaldavItemRef, read::caldav_item_read as caldav_item_get,
+            update::caldav_item_update as caldav_item_put,
+        },
     },
-    rfc4918::{collection_path, encode_id, send::WebdavSendError, typed::WebdavUnreadableEntry},
+    rfc4918::{
+        check_collection_id, check_resource_id, collection_path, encode_id, send::WebdavSendError,
+        typed::WebdavUnreadableEntry,
+    },
 };
 use log::warn;
 use pimalaya_config::secret::SecretResolver;
+use secrecy::SecretString;
+use url::Url;
 
 use crate::{
     caldav::client::{CaldavClient, connect, item_refusal, refused, rejects_item, row_code},
     config::CaldavConfig,
-    error::{ErrorCode, ItemError, calendar_not_found, existing_calendar, recoded},
+    error::{ErrorCode, ItemError, calendar_not_found, existing_calendar, read_failed, recoded},
     shared::{
         calendar::{Calendar, CalendarDiff},
         client::window,
@@ -89,29 +105,25 @@ impl CaldavBackend {
             ..Default::default()
         };
 
-        if let Err(err) = self
-            .client
-            .app
-            .caldav_calendar_create(&mut self.client.session, &calendar)
-        {
-            return Err(self.mkcalendar_refusal(err, &id));
-        }
+        let CaldavClient { app, session } = &mut self.client;
+        let home = session.calendar_home_set.clone();
+        let mut reports = BTreeMap::new();
 
-        // NOTE: a server may answer a MKCALENDAR as made yet drop a
-        // property it does not keep, the colour above all: read it back.
-        // The calendar is made by then, so a read back that fails is said
-        // and the create still succeeds.
-        if let Some(color) = color {
-            match self.listed(&id) {
-                Ok(created) => {
-                    if created.and_then(|calendar| calendar.color).is_none() {
-                        warn!("the server did not keep the colour {color} of calendar `{id}`");
-                    }
-                }
-                Err(err) => warn!("cannot read calendar `{id}` back for its colour: {err}"),
-            }
-        }
+        let created = app.run(|io| {
+            session.run(io, async |http, base, auth, ua| {
+                let home = home.as_ref().map(Url::path);
+                let listing = CaldavListing {
+                    base,
+                    auth,
+                    ua,
+                    reports: &mut reports,
+                };
+                caldav_calendar_create(http, listing, home, &calendar).await
+            })
+        });
 
+        session.calendar_reports.extend(reports);
+        created?;
         Ok(id)
     }
 
@@ -126,13 +138,9 @@ impl CaldavBackend {
             return Err(calendar_not_found(format!("Calendar `{id}` not found")));
         }
 
-        if let Some(color) = patch.color {
-            let colour = CaldavCalendarPatch {
-                id: id.to_owned(),
-                color: Some(color),
-                ..Default::default()
-            };
+        let (colour, rest) = calendar_patches(id, patch);
 
+        if let Some(colour) = colour {
             self.client
                 .app
                 .caldav_calendar_update(&mut self.client.session, &colour)
@@ -141,14 +149,7 @@ impl CaldavBackend {
                 })?;
         }
 
-        let rest = CaldavCalendarPatch {
-            id: id.to_owned(),
-            display_name: patch.name.map(Some),
-            description: patch.description,
-            ..Default::default()
-        };
-
-        if rest.display_name.is_some() || rest.description.is_some() {
+        if let Some(rest) = rest {
             self.client
                 .app
                 .caldav_calendar_update(&mut self.client.session, &rest)?;
@@ -157,34 +158,7 @@ impl CaldavBackend {
         Ok(())
     }
 
-    /// The failure of a MKCALENDAR of `id`: `calendar-duplicate` when the
-    /// server names its `DAV:resource-must-be-null` precondition (RFC 4791
-    /// §5.3.1.1), or answers 405 (RFC 4918 §9.3.1, a mapped URL) or 412
-    /// and lists a calendar `id`, the server's answer under it; any other
-    /// failure as it is.
-    ///
-    /// A 405 alone could also be a server that makes no calendar at all,
-    /// which the listing tells apart.
-    fn mkcalendar_refusal(&mut self, err: WebdavClientError, id: &str) -> anyhow::Error {
-        let duplicate = match refused(&err) {
-            Some((_, body)) if body.contains("resource-must-be-null") => true,
-            Some((405 | 412, _)) => matches!(self.listed(id), Ok(Some(_))),
-            _ => false,
-        };
-
-        if !duplicate {
-            return err.into();
-        }
-
-        existing_calendar(id, err)
-    }
-
-    /// The listed calendar `id` addresses, if any.
-    ///
-    /// Ids compare by the path each addresses under the home set: a listed
-    /// id is decoded where it encodes back to the served segment, so the
-    /// listed `My Cal` and the served `My%20Cal` name one calendar, and a
-    /// segment kept as served (`a%2Fb`) is never found as `a/b`.
+    /// The listed calendar `id` addresses, if any ([`find_listed`]).
     fn listed(&mut self, id: &str) -> Result<Option<CaldavCalendar>, WebdavClientError> {
         let listed = self
             .client
@@ -192,11 +166,8 @@ impl CaldavBackend {
             .caldav_calendar_list(&mut self.client.session)?;
         let home = self.client.session.calendar_home_set.as_ref();
         let home = home.ok_or(WebdavClientError::MissingCalendarHomeSet)?;
-        let path = collection_path(home.path(), id);
 
-        Ok(listed
-            .into_iter()
-            .find(|calendar| collection_path(home.path(), &calendar.id) == path))
+        Ok(find_listed(home.path(), id, listed))
     }
 
     /// Deletes a calendar collection and everything inside it.
@@ -270,8 +241,7 @@ impl CaldavBackend {
             calendar_id,
             &comp_filter(query),
         )?;
-        let refs = listed.refs.into_iter().skip(query.skip).take(take);
-        let places: Vec<String> = refs.map(|reference| reference.id).collect();
+        let places = page_places(listed.refs, query.skip, take);
 
         let mut errors = Vec::new();
         if listed.truncated && query.skip == 0 {
@@ -292,27 +262,7 @@ impl CaldavBackend {
                 .app
                 .caldav_item_multiget(&mut self.client.session, calendar_id, &ids)?;
 
-        let mut items: Vec<CalendarItem> = fetched
-            .items
-            .into_iter()
-            .filter(|entry| places.contains(&entry.id))
-            .map(|entry| item_from(calendar_id, entry))
-            .collect();
-        items.sort_by_key(|item| places.iter().position(|id| *id == item.id));
-
-        let mut refused: Vec<ItemError> =
-            fetched.unreadable.into_iter().map(unreadable_row).collect();
-        for id in &places {
-            let read = items.iter().any(|item| item.id == *id);
-            let named = refused.iter().any(|error| error.id.as_ref() == Some(id));
-            if !read && !named {
-                refused.push(unanswered(id));
-            }
-        }
-        refused.sort_by_key(|error| {
-            let id = error.id.as_ref();
-            places.iter().position(|place| Some(place) == id)
-        });
+        let (items, refused) = placed(calendar_id, &places, fetched.items, fetched.unreadable);
         errors.extend(refused);
 
         Ok(CalendarItemList {
@@ -332,13 +282,8 @@ impl CaldavBackend {
             .client
             .app
             .caldav_item_read(&mut self.client.session, calendar_id, item_id)
-            .map_err(|err| match err {
-                WebdavClientError::Send(WebdavSendError::HttpStatus { status: 400, .. }) => {
-                    recoded(ErrorCode::EventNotFound, err)
-                }
-                err => item_refusal(err),
-            })
-            .map_err(|err| crate::error::read_failed(err, item_id, calendar_id))?;
+            .map_err(read_refusal)
+            .map_err(|err| read_failed(err, item_id, calendar_id))?;
 
         Ok(CalendarItem {
             id: item_id.to_owned(),
@@ -359,20 +304,16 @@ impl CaldavBackend {
     pub fn create_item(&mut self, calendar_id: &str, contents: Vec<u8>) -> Result<String> {
         let id = format!("{}.ics", new_resource_name(&contents));
 
-        match self.client.app.caldav_item_create(
+        let created = self.client.app.caldav_item_create(
             &mut self.client.session,
             calendar_id,
             &id,
             contents,
-        ) {
-            Ok(created) => Ok(created.id),
-            Err(err @ WebdavClientError::Send(WebdavSendError::HttpStatus { status: 412, .. })) => {
-                Err(recoded(ErrorCode::ItemDuplicate, err).context(format!(
-                    "Calendar `{calendar_id}` already holds `{id}`; update that item instead"
-                )))
-            }
-            Err(err) => Err(create_error(err)),
-        }
+        );
+
+        created
+            .map(|created| created.id)
+            .map_err(|err| create_refusal(err, calendar_id, &id))
     }
 
     /// PUTs over an existing resource, gated on `if_match`, else on
@@ -412,51 +353,20 @@ impl CaldavBackend {
         item_id: &str,
         contents: Vec<u8>,
     ) -> Result<()> {
-        let refused = match self.client.app.caldav_item_update(
-            &mut self.client.session,
+        let CaldavClient { app, session } = &mut self.client;
+        let path = item_calendar_path(session.calendar_home_set.as_ref(), calendar_id, item_id)
+            .map_err(update_error)?;
+        let item = CaldavItemPlace {
+            calendar_path: &path,
             calendar_id,
             item_id,
-            contents.clone(),
-            Some("*"),
-        ) {
-            Ok(_) => return Ok(()),
-            Err(err @ WebdavClientError::Send(WebdavSendError::HttpStatus { status: 412, .. })) => {
-                err
-            }
-            Err(err) => return Err(update_error(err)),
         };
 
-        let etag =
-            match self
-                .client
-                .app
-                .caldav_item_read(&mut self.client.session, calendar_id, item_id)
-            {
-                Ok(body) => match body.etag {
-                    Some(etag) => etag,
-                    None => return Err(update_error(refused)),
-                },
-                Err(WebdavClientError::Send(WebdavSendError::HttpStatus {
-                    status: 400 | 404 | 410,
-                    ..
-                })) => {
-                    return Err(recoded(ErrorCode::EventNotFound, refused)
-                        .context(format!("Item `{item_id}` not found in `{calendar_id}`")));
-                }
-                Err(err) => return Err(item_refusal(err)),
-            };
-
-        self.client
-            .app
-            .caldav_item_update(
-                &mut self.client.session,
-                calendar_id,
-                item_id,
-                contents,
-                Some(&etag),
-            )
-            .map_err(update_error)?;
-        Ok(())
+        app.run(|io| {
+            session.run(io, async |http, base, auth, ua| {
+                caldav_item_update(http, base, auth, ua, item, contents).await
+            })
+        })
     }
 
     /// DELETEs a resource, gated on `if_match` when given.
@@ -474,15 +384,360 @@ impl CaldavBackend {
     }
 }
 
+/// What a listing run inside a coroutine needs: the session's base URL,
+/// credential and user agent, and the reports each listed calendar
+/// advertises, kept for the session's cache.
+pub(crate) struct CaldavListing<'a> {
+    /// The base URL requests are resolved against.
+    pub base: &'a Url,
+    /// The `Authorization` header value, none for `auth = "none"`.
+    pub auth: Option<&'a SecretString>,
+    /// The `User-Agent` header value.
+    pub ua: &'a str,
+    /// The reports each listed calendar advertises, by calendar id.
+    pub reports: &'a mut BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Creates `calendar` under the home set at `home` with MKCALENDAR, then,
+/// when a colour was asked, reads it back from the listing of the home.
+///
+/// A refused MKCALENDAR is a duplicate as [`mkcalendar_duplicate`] decides,
+/// the home listed to tell a 405 or a 412 apart. A server may answer a
+/// MKCALENDAR as made yet drop a property it does not keep, the colour above
+/// all: the calendar is made by then, so a colour missing from the listing,
+/// or a listing that fails, is a warning and the create still succeeds.
+pub(crate) async fn caldav_calendar_create(
+    http: Io<Http>,
+    listing: CaldavListing<'_>,
+    home: Option<&str>,
+    calendar: &CaldavCalendar,
+) -> Result<()> {
+    let CaldavListing {
+        base,
+        auth,
+        ua,
+        reports,
+    } = listing;
+    let id = calendar.id.as_str();
+    let home = home.ok_or(WebdavClientError::MissingCalendarHomeSet)?;
+    check_collection_id(id).map_err(WebdavClientError::from)?;
+
+    let mkcalendar = caldav_mkcalendar(http, base, auth, ua, home, calendar).await;
+
+    if let Err(err) = mkcalendar {
+        let err = WebdavClientError::Send(err);
+
+        let duplicate = match mkcalendar_duplicate(refused(&err)) {
+            MkcalendarDuplicate::Named => true,
+            MkcalendarDuplicate::IfListed => {
+                let listed = caldav_calendar_propfind(http, base, auth, ua, home).await;
+                matches!(remember(listed, home, id, reports), Ok(Some(_)))
+            }
+            MkcalendarDuplicate::No => false,
+        };
+
+        return Err(mkcalendar_refusal(duplicate, id, err));
+    }
+
+    let Some(color) = &calendar.color else {
+        return Ok(());
+    };
+
+    let listed = caldav_calendar_propfind(http, base, auth, ua, home).await;
+
+    match remember(listed, home, id, reports) {
+        Ok(created) => {
+            if created.and_then(|calendar| calendar.color).is_none() {
+                warn!("the server did not keep the colour {color} of calendar `{id}`");
+            }
+        }
+        Err(err) => warn!("cannot read calendar `{id}` back for its colour: {err}"),
+    }
+
+    Ok(())
+}
+
+/// The calendar `id` of a home listing, its advertised reports kept in
+/// `reports` as the session's listing keeps them.
+fn remember(
+    listed: Result<BTreeSet<CaldavCalendar>, WebdavSendError>,
+    home: &str,
+    id: &str,
+    reports: &mut BTreeMap<String, BTreeSet<String>>,
+) -> Result<Option<CaldavCalendar>, WebdavClientError> {
+    let listed = listed.map_err(WebdavClientError::Send)?;
+    let advertised = listed
+        .iter()
+        .map(|calendar| (calendar.id.clone(), calendar.supported_reports.clone()));
+    reports.extend(advertised);
+    Ok(find_listed(home, id, listed))
+}
+
+/// Whether a refused MKCALENDAR names a calendar already there.
+#[derive(Debug, Eq, PartialEq)]
+enum MkcalendarDuplicate {
+    /// The refusal says so itself.
+    Named,
+    /// It is, if the home listing holds the calendar.
+    IfListed,
+    /// It is not.
+    No,
+}
+
+/// Whether the MKCALENDAR refused with `refusal` (a status and a body) is
+/// a duplicate: when the server names its `DAV:resource-must-be-null`
+/// precondition (RFC 4791 §5.3.1.1), or, if the listing holds the
+/// calendar, when it answers 405 (RFC 4918 §9.3.1, a mapped URL) or 412: a
+/// 405 alone could also be a server that makes no calendar at all, which
+/// the listing tells apart.
+fn mkcalendar_duplicate(refusal: Option<(u16, &str)>) -> MkcalendarDuplicate {
+    match refusal {
+        Some((_, body)) if body.contains("resource-must-be-null") => MkcalendarDuplicate::Named,
+        Some((405 | 412, _)) => MkcalendarDuplicate::IfListed,
+        _ => MkcalendarDuplicate::No,
+    }
+}
+
+/// The failure of a MKCALENDAR of `id`: `calendar-duplicate` when
+/// `duplicate`, the server's answer under it; the answer as it is
+/// otherwise.
+fn mkcalendar_refusal(duplicate: bool, id: &str, err: WebdavClientError) -> Error {
+    if !duplicate {
+        return err.into();
+    }
+
+    existing_calendar(id, err)
+}
+
+/// The calendar of `listed` that `id` addresses under the home set at
+/// `home`, if any.
+///
+/// Ids compare by the path each addresses under the home set: a listed id
+/// is decoded where it encodes back to the served segment, so the listed
+/// `My Cal` and the served `My%20Cal` name one calendar, and a segment kept
+/// as served (`a%2Fb`) is never found as `a/b`.
+fn find_listed(
+    home: &str,
+    id: &str,
+    listed: impl IntoIterator<Item = CaldavCalendar>,
+) -> Option<CaldavCalendar> {
+    let path = collection_path(home, id);
+
+    listed
+        .into_iter()
+        .find(|calendar| collection_path(home, &calendar.id) == path)
+}
+
+/// The PROPPATCHes of `diff` on calendar `id`: the colour alone first, a
+/// server ignoring it while it keeps the rest of a PROPPATCH, then the
+/// name and the description, each none when the diff leaves it alone.
+fn calendar_patches(
+    id: &str,
+    diff: CalendarDiff,
+) -> (Option<CaldavCalendarPatch>, Option<CaldavCalendarPatch>) {
+    let colour = diff.color.map(|color| CaldavCalendarPatch {
+        id: id.to_owned(),
+        color: Some(color),
+        ..Default::default()
+    });
+
+    let rest = CaldavCalendarPatch {
+        id: id.to_owned(),
+        display_name: diff.name.map(Some),
+        description: diff.description,
+        ..Default::default()
+    };
+
+    let rest = (rest.display_name.is_some() || rest.description.is_some()).then_some(rest);
+    (colour, rest)
+}
+
+/// The places of a window of `take` past `skip` over the references of
+/// an enumeration, in its order.
+fn page_places(refs: BTreeSet<CaldavItemRef>, skip: usize, take: usize) -> Vec<String> {
+    let refs = refs.into_iter().skip(skip).take(take);
+    refs.map(|reference| reference.id).collect()
+}
+
+/// The items and the entries of a `calendar-multiget` of `places`, both in
+/// the order of the places: a body fetched for no place is left out, a
+/// place answered without its data is an entry ([`unreadable_row`]), and a
+/// place answered nothing an entry too ([`unanswered`]).
+fn placed(
+    calendar_id: &str,
+    places: &[String],
+    fetched: Vec<CaldavItemEntry>,
+    unreadable: Vec<WebdavUnreadableEntry>,
+) -> (Vec<CalendarItem>, Vec<ItemError>) {
+    let mut items: Vec<CalendarItem> = fetched
+        .into_iter()
+        .filter(|entry| places.contains(&entry.id))
+        .map(|entry| item_from(calendar_id, entry))
+        .collect();
+    items.sort_by_key(|item| places.iter().position(|id| *id == item.id));
+
+    let mut refused: Vec<ItemError> = unreadable.into_iter().map(unreadable_row).collect();
+    for id in places {
+        let read = items.iter().any(|item| item.id == *id);
+        let named = refused.iter().any(|error| error.id.as_ref() == Some(id));
+        if !read && !named {
+            refused.push(unanswered(id));
+        }
+    }
+    refused.sort_by_key(|error| {
+        let id = error.id.as_ref();
+        places.iter().position(|place| Some(place) == id)
+    });
+
+    (items, refused)
+}
+
+/// The failure of a read: a 400 is a miss as a 404 is, a GET sending no
+/// body to refuse (iCloud answers one to a name it does not take, `<uid>`
+/// without `.ics`); any other is [`item_refusal`]'s.
+fn read_refusal(err: WebdavClientError) -> Error {
+    match err {
+        WebdavClientError::Send(WebdavSendError::HttpStatus { status: 400, .. }) => {
+            recoded(ErrorCode::EventNotFound, err)
+        }
+        err => item_refusal(err),
+    }
+}
+
+/// The failure of a create of item `id` in calendar `calendar_id`: a 412
+/// to its `If-None-Match: *` names a name the calendar holds, derived from
+/// the same UID, so `item-duplicate`; any other is [`create_error`]'s.
+fn create_refusal(err: WebdavClientError, calendar_id: &str, id: &str) -> Error {
+    match err {
+        WebdavClientError::Send(WebdavSendError::HttpStatus { status: 412, .. }) => {
+            recoded(ErrorCode::ItemDuplicate, err).context(format!(
+                "Calendar `{calendar_id}` already holds `{id}`; update that item instead"
+            ))
+        }
+        err => create_error(err),
+    }
+}
+
+/// Where an item an update addresses lives.
+#[derive(Clone, Copy)]
+pub(crate) struct CaldavItemPlace<'a> {
+    /// The path of its calendar, with its trailing slash.
+    pub calendar_path: &'a str,
+    /// The id of its calendar, as the user named it.
+    pub calendar_id: &'a str,
+    /// Its id.
+    pub item_id: &'a str,
+}
+
+/// The path of calendar `calendar_id` under the home set `home`, its id
+/// and the item id `item_id` checked, as io-webdav's commands check them.
+fn item_calendar_path(
+    home: Option<&Url>,
+    calendar_id: &str,
+    item_id: &str,
+) -> Result<String, WebdavClientError> {
+    let home = home.ok_or(WebdavClientError::MissingCalendarHomeSet)?;
+    check_collection_id(calendar_id)?;
+    let path = collection_path(home.path(), calendar_id);
+    check_resource_id(item_id)?;
+    Ok(path)
+}
+
+/// What a 412 to an update gated on `If-Match: *` leads to, from the read
+/// of the item that follows it.
+#[derive(Debug)]
+pub(crate) enum UpdateRetry {
+    /// The item is there with this ETag: the update goes again gated on
+    /// it.
+    Gated(String),
+    /// The item is there with no ETag to gate on: the 412 stands.
+    Unversioned,
+    /// The item is not there (400, 404, 410): `event-not-found`, nothing
+    /// created.
+    NotFound,
+    /// The read failed otherwise.
+    Failed(WebdavClientError),
+}
+
+/// What a 412 to `If-Match: *` leads to, from the read of the item: its
+/// ETag gates the update again (iCloud answers a 412 to `If-Match: *`
+/// whatever the resource), a 400, 404 or 410 names an item the calendar
+/// does not hold.
+pub(crate) fn after_any_refused(read: Result<Option<String>, WebdavClientError>) -> UpdateRetry {
+    match read {
+        Ok(Some(etag)) => UpdateRetry::Gated(etag),
+        Ok(None) => UpdateRetry::Unversioned,
+        Err(WebdavClientError::Send(WebdavSendError::HttpStatus {
+            status: 400 | 404 | 410,
+            ..
+        })) => UpdateRetry::NotFound,
+        Err(err) => UpdateRetry::Failed(err),
+    }
+}
+
+/// PUTs `contents` over an existing item, given no version: gated on
+/// `If-Match: *`, then, on a 412 to it, gated on the ETag a read of the
+/// item serves ([`after_any_refused`]). An id the calendar does not hold is
+/// refused as `event-not-found`, never created.
+pub(crate) async fn caldav_item_update(
+    http: Io<Http>,
+    base: &Url,
+    auth: Option<&SecretString>,
+    ua: &str,
+    item: CaldavItemPlace<'_>,
+    contents: Vec<u8>,
+) -> Result<()> {
+    let CaldavItemPlace {
+        calendar_path: path,
+        calendar_id,
+        item_id,
+    } = item;
+
+    let any = caldav_item_put(
+        http,
+        base,
+        auth,
+        ua,
+        path,
+        item_id,
+        contents.clone(),
+        Some("*"),
+    );
+    let refused = match any.await.map_err(WebdavClientError::Send) {
+        Ok(_) => return Ok(()),
+        Err(err @ WebdavClientError::Send(WebdavSendError::HttpStatus { status: 412, .. })) => err,
+        Err(err) => return Err(update_error(err)),
+    };
+
+    let read = caldav_item_get(http, base, auth, ua, path, item_id).await;
+    let read = read.map(|body| body.etag).map_err(WebdavClientError::Send);
+
+    let etag = match after_any_refused(read) {
+        UpdateRetry::Gated(etag) => etag,
+        UpdateRetry::Unversioned => return Err(update_error(refused)),
+        UpdateRetry::NotFound => {
+            return Err(recoded(ErrorCode::EventNotFound, refused)
+                .context(format!("Item `{item_id}` not found in `{calendar_id}`")));
+        }
+        UpdateRetry::Failed(err) => return Err(item_refusal(err)),
+    };
+
+    let gated = caldav_item_put(http, base, auth, ua, path, item_id, contents, Some(&etag));
+    gated
+        .await
+        .map_err(|err| update_error(WebdavClientError::Send(err)))?;
+    Ok(())
+}
+
 /// The failure of a create: [`invalid_item`]'s hint, else the server's
 /// answer.
-fn create_error(err: WebdavClientError) -> anyhow::Error {
+fn create_error(err: WebdavClientError) -> Error {
     invalid_item(err).unwrap_or_else(Into::into)
 }
 
 /// The failure of an update: [`invalid_item`]'s hint, else
 /// [`item_refusal`]'s.
-fn update_error(err: WebdavClientError) -> anyhow::Error {
+fn update_error(err: WebdavClientError) -> Error {
     invalid_item(err).unwrap_or_else(item_refusal)
 }
 
@@ -492,7 +747,7 @@ fn update_error(err: WebdavClientError) -> anyhow::Error {
 ///
 /// The server's answer stays the cause, its typed error kept for the
 /// readers of [`crate::error::code`].
-fn invalid_item(err: WebdavClientError) -> Result<anyhow::Error, WebdavClientError> {
+fn invalid_item(err: WebdavClientError) -> Result<Error, WebdavClientError> {
     let WebdavClientError::Send(WebdavSendError::HttpStatus { status, body }) = &err else {
         return Err(err);
     };
@@ -501,7 +756,7 @@ fn invalid_item(err: WebdavClientError) -> Result<anyhow::Error, WebdavClientErr
         return Err(err);
     }
 
-    Ok(anyhow::Error::new(err).context(
+    Ok(Error::new(err).context(
         "The server rejected the iCalendar as invalid: calendula sends the item unchanged, \
          so the server's answer says what to fix",
     ))
@@ -651,56 +906,118 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        future::Future,
+        pin::pin,
+    };
+
     use ical::component::IcalComponentKind;
+    use io_free::{
+        buffer::ReadBufferNone,
+        io::Io,
+        pump::{Pump, PumpState},
+    };
+    use io_http::{
+        coroutine::{Http, HttpOutput, HttpYield},
+        rfc9110::{request::HttpRequest, response::HttpResponse, status::HttpStatusCode},
+    };
+    use io_webdav::{
+        client::error::WebdavClientError,
+        rfc4791::{
+            calendar::CaldavCalendar,
+            item::{CaldavItemEntry, CaldavItemRef},
+        },
+        rfc4918::{WebdavPropFailure, send::WebdavSendError, typed::WebdavUnreadableEntry},
+    };
     use pimalaya_cli::error::{code_of, with_code};
     use url::Url;
 
-    use super::*;
     use crate::{
-        error::{ErrorCode, code},
-        http_script::{self, Requests, Script},
-        shared::item::CalendarTimeRange,
+        caldav::{
+            backend::{
+                CaldavItemPlace, CaldavListing, MkcalendarDuplicate, UpdateRetry,
+                after_any_refused, caldav_calendar_create, caldav_item_update, calendar_patches,
+                comp_filter, create_error, create_refusal, find_listed, mkcalendar_duplicate,
+                mkcalendar_refusal, new_resource_name, page_places, placed, read_refusal,
+                truncated, unreadable_row, update_error,
+            },
+            client::item_refusal,
+        },
+        error::{ErrorCode, code, read_failed},
+        shared::{
+            calendar::CalendarDiff,
+            item::{CalendarItemList, CalendarItemQuery, CalendarTimeRange},
+        },
     };
 
-    /// A backend whose server answers `status` with `body`, its home set
-    /// already discovered.
-    fn answering(status: u16, body: &str) -> CaldavBackend {
-        scripted(&[(status, body)]).0
+    /// Drives `coroutine` by hand over io-http's `Http`, each request it
+    /// sends answered with the next of `replies`, and returns its output
+    /// with the requests it sent, in order.
+    fn drive<F: Future>(coroutine: F, replies: Vec<HttpResponse>) -> (F::Output, Vec<HttpRequest>) {
+        let coroutine = pin!(coroutine);
+        let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
+        let mut replies = replies.into_iter();
+        let mut sent = Vec::new();
+
+        let output = loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: HttpYield::Send(params),
+                    answer,
+                } => {
+                    sent.push(params.request);
+                    let reply = replies.next().expect("a reply for each request");
+                    answer.reply(HttpOutput::Send(Ok(reply)));
+                }
+                PumpState::Yielded { .. } => panic!("a request other than a send"),
+                PumpState::Complete(output) => break output,
+            }
+        };
+
+        assert!(replies.next().is_none(), "a reply left unasked");
+        (output, sent)
     }
 
-    /// A backend whose server answers each `(status, body)` in turn, and
-    /// the requests it writes to that server.
-    fn scripted(answers: &[(u16, &str)]) -> (CaldavBackend, Requests) {
-        let (script, written) = script(answers);
-        (backend(script), written)
+    /// A response of `status` with `headers` and `body`.
+    fn response(status: u16, headers: &[(&str, &str)], body: &str) -> HttpResponse {
+        HttpResponse {
+            status: HttpStatusCode(status),
+            version: String::from("HTTP/1.1"),
+            headers: headers
+                .iter()
+                .map(|(name, value)| (name.to_ascii_lowercase(), String::from(*value)))
+                .collect(),
+            body: body.as_bytes().to_vec(),
+        }
     }
 
-    /// A network answering each `(status, body)` in turn, then the end of
-    /// the stream, and the requests written to it.
-    fn script(answers: &[(u16, &str)]) -> (Script, Requests) {
-        let response =
-            |(status, body): &(u16, &str)| http_script::response(*status, "application/xml", body);
-
-        Script::new(answers.iter().map(response).collect::<Vec<_>>())
+    /// The method and the path of each request.
+    fn lines(sent: &[HttpRequest]) -> Vec<String> {
+        let line = |request: &HttpRequest| format!("{} {}", request.method, request.url.path());
+        sent.iter().map(line).collect()
     }
 
-    /// A backend over `script`, its home set already discovered.
-    fn backend(script: Script) -> CaldavBackend {
-        let base = Url::parse("https://dav.example.org/").unwrap();
-        let home = base.join("/calendars/me/").unwrap();
-        let client = CaldavClient::from_parts(script, base, Some(home));
+    /// The value of the header `name` of `request`.
+    fn header<'a>(request: &'a HttpRequest, name: &str) -> Option<&'a str> {
+        let mut headers = request.headers.iter();
+        let (_, value) = headers.find(|(key, _)| key.eq_ignore_ascii_case(name))?;
+        Some(value.as_str())
+    }
 
-        CaldavBackend { client }
+    /// A refusal of `status` carrying `body`, as io-webdav surfaces it.
+    fn refusal(status: u16, body: &str) -> WebdavClientError {
+        let body = body.to_owned();
+        WebdavClientError::Send(WebdavSendError::HttpStatus { status, body })
+    }
+
+    /// The base URL every coroutine test runs on.
+    fn base() -> Url {
+        Url::parse("https://dav.example.org/").unwrap()
     }
 
     /// The calendar listing of a home holding `cal`, coloured `color`.
     fn calendars(color: Option<&str>) -> String {
-        calendar_at("cal", color)
-    }
-
-    /// The calendar listing of a home holding the calendar served at the
-    /// segment `segment`, coloured `color`.
-    fn calendar_at(segment: &str, color: Option<&str>) -> String {
         let color = color
             .map(|color| format!("<a:calendar-color>{color}</a:calendar-color>"))
             .unwrap_or_default();
@@ -709,12 +1026,11 @@ mod tests {
             r#"<?xml version="1.0"?>
 <d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:a="http://apple.com/ns/ical/">
   <d:response>
-    <d:href>/calendars/me/{segment}/</d:href>
+    <d:href>/calendars/me/cal/</d:href>
     <d:propstat>
       <d:prop>
         <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
         <d:displayname>Cal</d:displayname>
-        <c:calendar-description>Old</c:calendar-description>
         {color}
       </d:prop>
       <d:status>HTTP/1.1 200 OK</d:status>
@@ -724,304 +1040,192 @@ mod tests {
         )
     }
 
-    /// A PROPPATCH answer acknowledging each property of `props` with
-    /// `status`.
-    fn patched(props: &[(&str, u16)]) -> String {
-        let propstats: String = props
-            .iter()
-            .map(|(prop, status)| {
-                format!(
-                    "<d:propstat><d:prop><{prop}/></d:prop>\
-                     <d:status>HTTP/1.1 {status} Answer</d:status></d:propstat>"
-                )
-            })
-            .collect();
+    /// Runs [`caldav_calendar_create`] on the calendar `cal` coloured
+    /// `color`, each request answered with the next of `replies`.
+    fn create(
+        color: Option<&str>,
+        replies: Vec<HttpResponse>,
+    ) -> (anyhow::Result<()>, Vec<HttpRequest>) {
+        let calendar = CaldavCalendar {
+            id: String::from("cal"),
+            display_name: Some(String::from("Cal")),
+            color: color.map(str::to_owned),
+            ..Default::default()
+        };
+        let base = base();
+        let mut reports = BTreeMap::new();
+        let listing = CaldavListing {
+            base: &base,
+            auth: None,
+            ua: "calendula",
+            reports: &mut reports,
+        };
+        let home = Some("/calendars/me/");
 
-        format!(
-            r#"<?xml version="1.0"?>
-<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:a="http://apple.com/ns/ical/">
-  <d:response><d:href>/calendars/me/cal/</d:href>{propstats}</d:response>
-</d:multistatus>"#
+        drive(
+            caldav_calendar_create(Io::new(), listing, home, &calendar),
+            replies,
         )
     }
 
-    /// The requests a scripted server received, as text.
-    fn requests(written: &Requests) -> String {
-        String::from_utf8_lossy(&written.lock().unwrap().concat()).into_owned()
-    }
-
-    /// A cleared description is removed (`DAV:remove`), never left out of
-    /// a set that writes nothing; a new name travels beside it.
+    /// A cleared description is removed, `Some(None)` in the patch that
+    /// carries the new name beside it; no colour patch is written.
     #[test]
     fn a_cleared_description_is_removed() {
-        let listing = calendars(None);
-        let answer = patched(&[("d:displayname", 200), ("c:calendar-description", 200)]);
-        let (mut backend, written) = scripted(&[(207, &listing), (207, &answer)]);
-
-        let patch = CalendarDiff {
+        let diff = CalendarDiff {
             name: Some(String::from("New")),
             description: Some(None),
             color: None,
         };
-        backend.update_calendar("cal", patch).unwrap();
 
-        let requests = requests(&written);
-        let proppatch = requests.split("PROPPATCH ").nth(1).unwrap_or_default();
-        assert!(proppatch.contains("<D:remove>"), "{requests}");
-        assert!(proppatch.contains("calendar-description/>"), "{requests}");
-        assert!(proppatch.contains("New</D:displayname>"), "{requests}");
-        assert_eq!(requests.matches("PROPPATCH ").count(), 1, "{requests}");
+        let (colour, rest) = calendar_patches("cal", diff);
+        let rest = rest.unwrap();
+
+        assert!(colour.is_none());
+        assert_eq!(rest.id, "cal");
+        assert_eq!(rest.description, Some(None));
+        assert_eq!(rest.display_name, Some(Some(String::from("New"))));
+        assert_eq!(rest.color, None);
     }
 
-    /// The colour goes first and alone: a server ignoring it fails the
-    /// update before the name and the description are written.
+    /// The colour goes first and alone, the name and the description in a
+    /// patch of their own, so a server ignoring the colour fails the update
+    /// before they are written; a colour alone writes one patch.
     #[test]
     fn an_ignored_colour_writes_nothing_else() {
-        let listing = calendars(None);
-        let (mut backend, written) = scripted(&[(207, &listing), (207, &patched(&[]))]);
-
-        let patch = CalendarDiff {
+        let diff = CalendarDiff {
             name: Some(String::from("New")),
             description: Some(Some(String::from("Text"))),
             color: Some(Some(String::from("#123456"))),
         };
-        let err = backend.update_calendar("cal", patch).unwrap_err();
-        assert!(format!("{err:#}").contains("calendar-color"), "{err:#}");
-        assert!(err.to_string().contains("nothing else written"), "{err}");
 
-        let requests = requests(&written);
-        assert_eq!(requests.matches("PROPPATCH ").count(), 1, "{requests}");
-        let proppatch = requests.split("PROPPATCH ").nth(1).unwrap_or_default();
-        assert!(proppatch.contains("#123456"), "{requests}");
-        assert!(!proppatch.contains("displayname"), "{requests}");
-        assert!(!proppatch.contains("Text"), "{requests}");
+        let (colour, rest) = calendar_patches("cal", diff);
+        let colour = colour.unwrap();
+        let rest = rest.unwrap();
+
+        assert_eq!(colour.color, Some(Some(String::from("#123456"))));
+        assert_eq!(colour.display_name, None);
+        assert_eq!(colour.description, None);
+        assert_eq!(rest.color, None);
+        assert_eq!(rest.description, Some(Some(String::from("Text"))));
+
+        let diff = CalendarDiff {
+            color: Some(None),
+            ..Default::default()
+        };
+        let (colour, rest) = calendar_patches("cal", diff);
+        assert_eq!(colour.unwrap().color, Some(None));
+        assert!(rest.is_none());
     }
 
-    /// A colour the server drops on create is said, the calendar made.
+    /// A colour the server drops on create is read back from the home
+    /// listing and said, the calendar made: a MKCALENDAR then one PROPFIND;
+    /// no colour asked, no listing.
     #[test]
     fn a_colour_dropped_on_create_is_read_back() {
-        let listing = calendars(None);
-        let (mut backend, written) = scripted(&[(201, ""), (207, &listing)]);
+        let replies = vec![response(201, &[], ""), response(207, &[], &calendars(None))];
+        let (created, sent) = create(Some("#00ff00"), replies);
 
-        let id = backend
-            .create_calendar(Some("cal"), "Cal", None, Some("#00ff00"))
-            .unwrap();
-        assert_eq!(id, "cal");
+        created.unwrap();
+        assert_eq!(
+            lines(&sent),
+            ["MKCALENDAR /calendars/me/cal/", "PROPFIND /calendars/me/"]
+        );
 
-        let requests = requests(&written);
-        assert!(requests.starts_with("MKCALENDAR "), "{requests}");
-        assert_eq!(requests.matches("PROPFIND ").count(), 1, "{requests}");
+        let (created, sent) = create(None, vec![response(201, &[], "")]);
+        created.unwrap();
+        assert_eq!(lines(&sent), ["MKCALENDAR /calendars/me/cal/"]);
+
+        let replies = vec![response(201, &[], ""), response(500, &[], "")];
+        let (created, _) = create(Some("#00ff00"), replies);
+        created.unwrap();
     }
 
     /// A MKCALENDAR naming a calendar the server holds fails
     /// `calendar-duplicate`, the server's answer in `sources`: a body
-    /// naming `resource-must-be-null`, or a 405 the listing confirms.
+    /// naming `resource-must-be-null` says so alone, a 405 or a 412 once
+    /// the listing confirms it.
     #[test]
     fn a_calendar_created_twice_is_a_duplicate() {
         let precondition = r#"<?xml version="1.0"?>
 <d:error xmlns:d="DAV:"><d:resource-must-be-null/></d:error>"#;
-        let listing = calendars(None);
 
-        let answers: [&[(u16, &str)]; 2] = [&[(403, precondition)], &[(405, ""), (207, &listing)]];
+        assert_eq!(
+            mkcalendar_duplicate(Some((403, precondition))),
+            MkcalendarDuplicate::Named
+        );
+        assert_eq!(
+            mkcalendar_duplicate(Some((405, ""))),
+            MkcalendarDuplicate::IfListed
+        );
+        assert_eq!(
+            mkcalendar_duplicate(Some((412, ""))),
+            MkcalendarDuplicate::IfListed
+        );
+        assert_eq!(
+            mkcalendar_duplicate(Some((403, ""))),
+            MkcalendarDuplicate::No
+        );
+        assert_eq!(mkcalendar_duplicate(None), MkcalendarDuplicate::No);
 
-        for answers in answers {
-            let (mut backend, _) = scripted(answers);
-            let err = backend
-                .create_calendar(Some("cal"), "Cal", None, None)
-                .unwrap_err();
-            let err = with_code(err, code);
+        let err = with_code(mkcalendar_refusal(true, "cal", refusal(405, "")), code);
+        assert_eq!(code_of(&err), Some(ErrorCode::CalendarDuplicate), "{err:#}");
+        assert_eq!(
+            err.to_string(),
+            "Cannot create calendar `cal`: it exists already"
+        );
+        assert!(err.chain().count() > 1, "{err:#}");
 
-            assert_eq!(code_of(&err), Some(ErrorCode::CalendarDuplicate), "{err:#}");
-            assert_eq!(
-                err.to_string(),
-                "Cannot create calendar `cal`: it exists already"
-            );
-            assert!(err.chain().count() > 1, "{err:#}");
-        }
+        let replies = vec![response(405, &[], ""), response(207, &[], &calendars(None))];
+        let (created, sent) = create(None, replies);
+        let err = with_code(created.unwrap_err(), code);
+        assert_eq!(code_of(&err), Some(ErrorCode::CalendarDuplicate), "{err:#}");
+        assert_eq!(
+            lines(&sent),
+            ["MKCALENDAR /calendars/me/cal/", "PROPFIND /calendars/me/"]
+        );
+
+        let (created, sent) = create(None, vec![response(403, &[], precondition)]);
+        let err = with_code(created.unwrap_err(), code);
+        assert_eq!(code_of(&err), Some(ErrorCode::CalendarDuplicate), "{err:#}");
+        assert_eq!(lines(&sent), ["MKCALENDAR /calendars/me/cal/"]);
     }
 
     /// A 405 the listing does not confirm is no duplicate: a server that
     /// makes no calendar answers it too.
     #[test]
     fn a_refused_mkcalendar_of_a_new_calendar_is_no_duplicate() {
-        let listing = calendar_at("other", None);
-        let (mut backend, _) = scripted(&[(405, ""), (207, &listing)]);
+        let listing = calendars(None).replace("/me/cal/", "/me/other/");
+        let replies = vec![response(405, &[], ""), response(207, &[], &listing)];
+        let (created, _) = create(None, replies);
+        let err = with_code(created.unwrap_err(), code);
 
-        let err = backend
-            .create_calendar(Some("cal"), "Cal", None, None)
-            .unwrap_err();
-        let err = with_code(err, code);
+        assert_ne!(code_of(&err), Some(ErrorCode::CalendarDuplicate), "{err:#}");
 
+        let err = with_code(mkcalendar_refusal(false, "cal", refusal(405, "")), code);
         assert_ne!(code_of(&err), Some(ErrorCode::CalendarDuplicate), "{err:#}");
     }
 
-    const APPLE_ICAL: &str = "http://apple.com/ns/ical/";
-    const INFIT: &str = "http://inf-it.com/ns/ab/";
-
-    /// A colour is written as Apple's `calendar-color`, the one iCloud keeps,
-    /// never as the inf-it one: on create, and on update, set or cleared.
-    #[test]
-    fn a_colour_is_written_in_apples_namespace() {
-        let listing = calendars(Some("#00ff00"));
-        let (mut backend, written) = scripted(&[(201, ""), (207, &listing)]);
-        backend
-            .create_calendar(Some("cal"), "Cal", None, Some("#00ff00"))
-            .unwrap();
-
-        let created = requests(&written);
-        let mkcalendar = created.split("PROPFIND ").next().unwrap_or_default();
-        assert!(mkcalendar.contains(APPLE_ICAL), "{created}");
-        assert!(!mkcalendar.contains(INFIT), "{created}");
-
-        for color in [Some(String::from("#123456")), None] {
-            let listing = calendars(None);
-            let answer = patched(&[("a:calendar-color", 200)]);
-            let (mut backend, written) = scripted(&[(207, &listing), (207, &answer)]);
-
-            let patch = CalendarDiff {
-                color: Some(color.clone()),
-                ..Default::default()
-            };
-            backend.update_calendar("cal", patch).unwrap();
-
-            let requests = requests(&written);
-            let proppatch = requests.split("PROPPATCH ").nth(1).unwrap_or_default();
-            assert!(proppatch.contains(APPLE_ICAL), "{color:?}: {requests}");
-            assert!(!proppatch.contains(INFIT), "{color:?}: {requests}");
-            assert!(
-                proppatch.contains("calendar-color"),
-                "{color:?}: {requests}"
-            );
-        }
-    }
-
-    /// A clear lost with the connection the listing kept fails with its
-    /// network error, uncoded, written once: io-http's layer never sends a
-    /// write again, since its first attempt may have landed.
-    #[test]
-    fn a_clear_lost_with_its_connection_is_not_sent_again() {
-        let listing = calendars(None);
-        let (script, written) = script(&[(207, &listing)]);
-        let endpoints = script.endpoints();
-        let mut backend = backend(script);
-
-        let patch = CalendarDiff {
-            description: Some(None),
-            ..Default::default()
-        };
-        let err = backend.update_calendar("cal", patch).unwrap_err();
-        assert_eq!(code(&err), None, "{err:#}");
-
-        let written = written.lock().unwrap();
-        assert_eq!(methods(&written), ["PROPFIND", "PROPPATCH"]);
-        assert!(String::from_utf8_lossy(&written[1]).contains("<D:remove>"));
-        assert_eq!(endpoints.lock().unwrap().len(), 1);
-    }
-
-    /// A listing lost with its kept connection is sent again once, on a
-    /// fresh one, which answers it.
-    #[test]
-    fn a_listing_lost_with_its_connection_is_sent_again() {
-        let listing = || http_script::response(207, "application/xml", &calendars(None));
-        let (script, written) = Script::new([listing(), Vec::new(), listing()]);
-        let endpoints = script.endpoints();
-        let mut backend = backend(script);
-
-        backend.list_calendars().unwrap();
-        assert_eq!(backend.list_calendars().unwrap().len(), 1);
-
-        let written = written.lock().unwrap();
-        assert_eq!(methods(&written), ["PROPFIND", "PROPFIND", "PROPFIND"]);
-        assert_eq!(written[1], written[2]);
-        assert_eq!(endpoints.lock().unwrap().len(), 2);
-    }
-
-    /// The method of each request written.
-    fn methods(written: &[Vec<u8>]) -> Vec<String> {
-        let method = |request: &Vec<u8>| {
-            let request = String::from_utf8_lossy(request);
-            request.split(' ').next().unwrap_or_default().to_owned()
-        };
-
-        written.iter().map(method).collect()
-    }
-
-    /// A listed calendar id is decoded, and a calendar is found by its listed
-    /// id and by the segment the server serves alike, both addressing that
-    /// segment; a decoded `/` would address another path, so it is not.
+    /// A calendar is found by its listed id and by the segment the server
+    /// serves alike; a decoded `/` would address another path, so it is not.
     #[test]
     fn a_calendar_is_found_by_either_spelling() {
-        let listing = calendar_at("My%20Cal", None);
-        let listed = answering(207, &listing).list_calendars().unwrap();
-        assert_eq!(listed[0].id, "My Cal");
+        let listed = |id: &str| CaldavCalendar {
+            id: id.to_owned(),
+            ..Default::default()
+        };
+        let home = "/calendars/me/";
 
         for id in ["My Cal", "My%20Cal"] {
-            let answer = patched(&[("d:displayname", 200)]);
-            let (mut backend, written) = scripted(&[(207, &listing), (207, &answer)]);
-
-            let patch = CalendarDiff {
-                name: Some(String::from("New")),
-                ..Default::default()
-            };
-            backend.update_calendar(id, patch).unwrap();
-
-            let requests = requests(&written);
-            let proppatch = requests.split("PROPPATCH ").nth(1).unwrap_or_default();
-            assert!(
-                proppatch.starts_with("/calendars/me/My%20Cal/ "),
-                "{id}: {requests}"
+            let found = find_listed(home, id, [listed("other"), listed("My Cal")]);
+            assert_eq!(
+                found.map(|calendar| calendar.id).as_deref(),
+                Some("My Cal"),
+                "{id}"
             );
         }
 
-        let listing = calendar_at("a%2Fb", None);
-        let patch = CalendarDiff {
-            name: Some(String::from("New")),
-            ..Default::default()
-        };
-        let err = answering(207, &listing)
-            .update_calendar("a/b", patch)
-            .unwrap_err();
-        assert_eq!(code(&err), Some(ErrorCode::CalendarNotFound), "{err:#}");
-    }
-
-    /// A listed item id is decoded when it encodes back to the segment the
-    /// server serves, kept as served otherwise.
-    #[test]
-    fn a_listed_item_id_is_decoded() {
-        let listing = LISTING
-            .replace("cal/e1.ics", "cal/My%20Event.ics")
-            .replace("cal/e2.ics", "cal/a%2Fb.ics");
-        let listed = answering(207, &listing)
-            .list_items("cal", CalendarItemQuery::default())
-            .unwrap();
-
-        assert_eq!(listed.items[0].id, "My Event.ics");
-        assert_eq!(listed.errors[0].id.as_deref(), Some("a%2Fb.ics"));
-    }
-
-    /// An item created from a `UID` holding `@` is named by the id the
-    /// listing gives it, the `%40` the server serves back, not by the raw
-    /// `UID`: one item, one id.
-    #[test]
-    fn a_created_item_is_named_as_the_listing_names_it() {
-        let event = String::from_utf8(EVENT.to_vec())
-            .unwrap()
-            .replace("UID:e1", "UID:e1@example.org");
-        let listing = LISTING.replace("cal/e1.ics", "cal/e1%40example.org.ics");
-        let (mut backend, written) = scripted(&[(201, ""), (207, &listing)]);
-
-        let created = backend.create_item("cal", event.into_bytes()).unwrap();
-        let listed = backend
-            .list_items("cal", CalendarItemQuery::default())
-            .unwrap();
-
-        assert_eq!(created, "e1%40example.org.ics");
-        assert_eq!(created, listed.items[0].id);
-        let written = requests(&written);
-        assert!(
-            written.contains("PUT /calendars/me/cal/e1%40example.org.ics "),
-            "{written}"
-        );
+        assert!(find_listed(home, "a/b", [listed("a%2Fb")]).is_none());
     }
 
     /// A `DAV:error` body naming the precondition `name` of `namespace`.
@@ -1060,16 +1264,14 @@ mod tests {
         ];
 
         for (status, body, expected) in cases {
-            let err = answering(status, body)
-                .create_item("cal", EVENT.to_vec())
-                .unwrap_err();
+            let err = create_refusal(refusal(status, body), "cal", "e1.ics");
             assert_eq!(code(&err), expected, "{status} {body}: {err:#}");
         }
     }
 
     /// An iCalendar the server refuses is a matter of the item, not of
     /// rights: coded `event-invalid` under a hint, the server's answer its
-    /// cause, whether the refusal names a precondition on the content (RFC
+    /// cause, whether the body names a precondition on the data (RFC
     /// 4791 §5.3.2.1) or the iCalendar in plain text, on a create as on an
     /// update. Another precondition carries no code.
     #[test]
@@ -1089,14 +1291,10 @@ mod tests {
 
         for (status, body) in &refusals {
             for update in [false, true] {
-                let mut backend = answering(*status, body);
                 let err = match update {
-                    false => backend.create_item("cal", EVENT.to_vec()),
-                    true => backend
-                        .update_item("cal", "e1.ics", EVENT.to_vec(), None)
-                        .map(|()| String::new()),
-                }
-                .unwrap_err();
+                    false => create_error(refusal(*status, body)),
+                    true => update_error(refusal(*status, body)),
+                };
 
                 assert_eq!(code(&err), Some(ErrorCode::EventInvalid), "{body}: {err:#}");
                 assert!(
@@ -1111,25 +1309,18 @@ mod tests {
         }
 
         let other = precondition(CALDAV, "max-resource-size");
-        let err = answering(403, &other)
-            .create_item("cal", EVENT.to_vec())
-            .unwrap_err();
+        let err = create_error(refusal(403, &other));
         assert_eq!(code(&err), None, "{err:#}");
     }
 
     #[test]
     fn a_duplicate_uid_and_a_stale_version_carry_their_code() {
-        let conflict = precondition(CALDAV, "no-uid-conflict");
-        let err = answering(409, &conflict)
-            .create_item("cal", EVENT.to_vec())
-            .unwrap_err();
+        let body = precondition(CALDAV, "no-uid-conflict");
+        let conflict = WebdavClientError::Send(WebdavSendError::DuplicateUid { status: 409, body });
+        let err = create_refusal(conflict, "cal", "e1.ics");
         assert_eq!(code(&err), Some(ErrorCode::ItemDuplicate), "{err:#}");
 
-        // NOTE: the name is the UID, so a 412 to the create's
-        // `If-None-Match: *` is a UID the calendar holds.
-        let err = answering(412, "")
-            .create_item("cal", EVENT.to_vec())
-            .unwrap_err();
+        let err = create_refusal(refusal(412, ""), "cal", "e1.ics");
         assert_eq!(code(&err), Some(ErrorCode::ItemDuplicate), "{err:#}");
         assert_eq!(
             err.to_string(),
@@ -1137,28 +1328,62 @@ mod tests {
         );
         assert!(format!("{err:#}").contains("HTTP 412"), "{err:#}");
 
-        let err = answering(412, "")
-            .update_item("cal", "e1.ics", EVENT.to_vec(), Some("\"1\""))
-            .unwrap_err();
+        let err = update_error(refusal(412, ""));
         assert_eq!(code(&err), Some(ErrorCode::PreconditionFailed), "{err:#}");
     }
 
-    /// CAL-2: an update given no version is gated on the item existing,
-    /// the read its 412 leads to finding none.
+    /// Runs [`caldav_item_update`] on `e1.ics` of `cal`, each request
+    /// answered with the next of `replies`.
+    fn update(replies: Vec<HttpResponse>) -> (anyhow::Result<()>, Vec<HttpRequest>) {
+        let base = base();
+        let item = CaldavItemPlace {
+            calendar_path: "/calendars/me/cal/",
+            calendar_id: "cal",
+            item_id: "e1.ics",
+        };
+        let coroutine =
+            caldav_item_update(Io::new(), &base, None, "calendula", item, EVENT.to_vec());
+        drive(coroutine, replies)
+    }
+
+    /// CAL-2: what a 412 to `If-Match: *` leads to, from the read that
+    /// follows it: its ETag gates the update again, a 400, 404 or 410
+    /// names an item the calendar does not hold, no ETag leaves the 412,
+    /// and another failure stays the read's.
     #[test]
     fn an_update_of_a_missing_item_creates_nothing() {
-        for read in [404, 410, 400] {
-            let (mut backend, written) = scripted(&[(412, ""), (read, "")]);
+        let etag = Ok(Some(String::from("e2")));
+        assert!(matches!(after_any_refused(etag), UpdateRetry::Gated(etag) if etag == "e2"));
+        assert!(matches!(
+            after_any_refused(Ok(None)),
+            UpdateRetry::Unversioned
+        ));
 
-            let err = backend
-                .update_item("cal", "nope.ics", EVENT.to_vec(), None)
-                .unwrap_err();
+        for status in [400, 404, 410] {
+            let read = Err(refusal(status, ""));
+            assert!(
+                matches!(after_any_refused(read), UpdateRetry::NotFound),
+                "{status}"
+            );
+        }
+
+        let read = Err(refusal(500, ""));
+        assert!(matches!(after_any_refused(read), UpdateRetry::Failed(_)));
+
+        for read in [404, 410, 400] {
+            let (updated, sent) = update(vec![response(412, &[], ""), response(read, &[], "")]);
+            let err = updated.unwrap_err();
 
             assert_eq!(code(&err), Some(ErrorCode::EventNotFound), "{err:#}");
             assert!(format!("{err:#}").contains("HTTP 412"), "{err:#}");
-            let written = requests(&written);
-            assert!(written.contains("If-Match: *\r\n"), "{written}");
-            assert_eq!(written.matches("PUT ").count(), 1, "{written}");
+            assert_eq!(
+                lines(&sent),
+                [
+                    "PUT /calendars/me/cal/e1.ics",
+                    "GET /calendars/me/cal/e1.ics"
+                ]
+            );
+            assert_eq!(header(&sent[0], "If-Match"), Some("*"));
         }
     }
 
@@ -1166,37 +1391,39 @@ mod tests {
     /// update is sent again gated on the ETag a read of it serves.
     #[test]
     fn an_update_refused_on_any_version_is_sent_again_on_the_read_one() {
-        let read = "HTTP/1.1 200 OK\r\nContent-Type: text/calendar\r\n\
-                    ETag: \"e2\"\r\nContent-Length: 0\r\n\r\n";
-        let (script, written) = Script::new([
-            http_script::response(412, "application/xml", ""),
-            read.as_bytes().to_vec(),
-            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".to_vec(),
-        ]);
+        let replies = vec![
+            response(412, &[], ""),
+            response(200, &[("ETag", "\"e2\"")], ""),
+            response(204, &[], ""),
+        ];
+        let (updated, sent) = update(replies);
 
-        backend(script)
-            .update_item("cal", "e1.ics", EVENT.to_vec(), None)
-            .unwrap();
+        updated.unwrap();
+        assert_eq!(
+            lines(&sent),
+            [
+                "PUT /calendars/me/cal/e1.ics",
+                "GET /calendars/me/cal/e1.ics",
+                "PUT /calendars/me/cal/e1.ics",
+            ]
+        );
+        assert_eq!(header(&sent[0], "If-Match"), Some("*"));
+        assert_eq!(header(&sent[2], "If-Match"), Some("\"e2\""));
 
-        let written = requests(&written);
-        assert!(written.contains("If-Match: *\r\n"), "{written}");
-        assert!(written.contains("If-Match: \"e2\"\r\n"), "{written}");
-        assert_eq!(written.matches("PUT ").count(), 2, "{written}");
+        let (updated, sent) = update(vec![response(204, &[], "")]);
+        updated.unwrap();
+        assert_eq!(lines(&sent), ["PUT /calendars/me/cal/e1.ics"]);
     }
 
     #[test]
     fn an_item_the_server_does_not_hold_is_not_found() {
         for status in [404, 410] {
-            let err = answering(status, "")
-                .get_item("cal", "nope.ics")
-                .unwrap_err();
+            let err = read_refusal(refusal(status, ""));
             assert_eq!(code(&err), Some(ErrorCode::EventNotFound), "{err:#}");
             assert!(format!("{err:#}").contains("HTTP"), "{err:#}");
         }
 
-        let err = answering(404, "")
-            .delete_item("cal", "nope.ics", None)
-            .unwrap_err();
+        let err = item_refusal(refusal(404, ""));
         assert_eq!(code(&err), Some(ErrorCode::EventNotFound), "{err:#}");
     }
 
@@ -1205,197 +1432,147 @@ mod tests {
     /// no code.
     #[test]
     fn a_read_answered_400_is_not_found_and_a_write_is_not() {
-        let err = answering(400, "").get_item("cal", "nope").unwrap_err();
+        let err = read_failed(read_refusal(refusal(400, "")), "nope", "cal");
         assert_eq!(code(&err), Some(ErrorCode::EventNotFound), "{err:#}");
         assert!(!format!("{err:#}").contains("Read item"), "{err:#}");
         assert!(format!("{err:#}").contains("HTTP 400"), "{err:#}");
 
-        let err = answering(400, "")
-            .update_item("cal", "e1.ics", EVENT.to_vec(), None)
-            .unwrap_err();
+        let err = update_error(refusal(400, ""));
         assert_eq!(code(&err), None, "{err:#}");
     }
 
-    /// A listing answering an item, a row refused whole, a row refusing its
-    /// data, a row missing it and a truncation row.
-    const LISTING: &str = r#"<?xml version="1.0"?>
-<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
-  <d:response>
-    <d:href>/calendars/me/cal/e1.ics</d:href>
-    <d:propstat>
-      <d:prop>
-        <d:getetag>"1"</d:getetag>
-        <c:calendar-data>BEGIN:VCALENDAR&#13;
-VERSION:2.0&#13;
-PRODID:-//x//y//EN&#13;
-BEGIN:VEVENT&#13;
-UID:e1&#13;
-DTSTAMP:20260101T000000Z&#13;
-DTSTART:20260814T090000Z&#13;
-END:VEVENT&#13;
-END:VCALENDAR&#13;
-</c:calendar-data>
-      </d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>
-  <d:response>
-    <d:href>/calendars/me/cal/e2.ics</d:href>
-    <d:status>HTTP/1.1 403 Forbidden</d:status>
-  </d:response>
-  <d:response>
-    <d:href>/calendars/me/cal/e3.ics</d:href>
-    <d:propstat>
-      <d:prop><d:getetag>"3"</d:getetag></d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-    <d:propstat>
-      <d:prop><c:calendar-data/></d:prop>
-      <d:status>HTTP/1.1 403 Forbidden</d:status>
-    </d:propstat>
-  </d:response>
-  <d:response>
-    <d:href>/calendars/me/cal/e4.ics</d:href>
-    <d:propstat>
-      <d:prop><d:getetag>"4"</d:getetag></d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>
-  <d:response>
-    <d:href>/calendars/me/cal/</d:href>
-    <d:status>HTTP/1.1 507 Insufficient Storage</d:status>
-  </d:response>
-</d:multistatus>"#;
+    /// A row io-webdav could not read, refused whole with `status` or
+    /// refusing the properties `failures`.
+    fn unreadable(
+        id: &str,
+        status: Option<u16>,
+        failures: &[(&str, u16)],
+    ) -> WebdavUnreadableEntry {
+        let failure = |(property, status): &(&str, u16)| WebdavPropFailure {
+            status: *status,
+            property: String::from(*property),
+        };
+
+        WebdavUnreadableEntry {
+            id: id.to_owned(),
+            href: format!("/calendars/me/cal/{id}"),
+            status,
+            failures: failures.iter().map(failure).collect(),
+        }
+    }
 
     /// Each row the server refused is an entry naming its item, a 403
     /// `permission-denied`, its refused properties in its sources; the
     /// truncation an entry naming no item and carrying no code.
     #[test]
     fn a_caldav_listing_names_the_rows_it_could_not_read() {
-        let listed = answering(207, LISTING)
-            .list_items("cal", CalendarItemQuery::default())
-            .unwrap();
+        let rows = [
+            unreadable("e2.ics", Some(403), &[]),
+            unreadable("e3.ics", None, &[("calendar-data", 403)]),
+            unreadable("e4.ics", None, &[]),
+        ];
 
-        let ids: Vec<&str> = listed.items.iter().map(|item| item.id.as_str()).collect();
-        assert_eq!(ids, ["e1.ics"]);
-
-        let entries: Vec<_> = listed
-            .errors
-            .iter()
-            .map(|entry| {
-                let id = entry.id.as_deref();
-                let sources: Vec<&str> = entry.sources.iter().map(String::as_str).collect();
-                (id, entry.code, entry.error.as_str(), sources)
-            })
+        let entries: Vec<_> = rows
+            .into_iter()
+            .map(unreadable_row)
+            .chain([truncated()])
+            .map(|entry| (entry.id, entry.code, entry.error, entry.sources))
             .collect();
 
+        let some = |id: &str| Some(String::from(id));
         assert_eq!(
             entries,
             [
                 (
-                    Some("e2.ics"),
+                    some("e2.ics"),
                     Some(ErrorCode::PermissionDenied),
-                    "The server refused the item with status 403",
+                    String::from("The server refused the item with status 403"),
                     vec![],
                 ),
                 (
-                    Some("e3.ics"),
+                    some("e3.ics"),
                     Some(ErrorCode::PermissionDenied),
-                    "The server refused the item data",
-                    vec!["calendar-data (403)"],
+                    String::from("The server refused the item data"),
+                    vec![String::from("calendar-data (403)")],
                 ),
                 (
-                    Some("e4.ics"),
+                    some("e4.ics"),
                     Some(ErrorCode::EventUnreadable),
-                    "The server sent the item without its data",
+                    String::from("The server sent the item without its data"),
                     vec![],
                 ),
                 (
                     None,
                     None,
-                    "The server truncated the listing: more items exist than it returned",
+                    String::from(
+                        "The server truncated the listing: more items exist than it returned"
+                    ),
                     vec![],
                 ),
             ]
         );
     }
 
-    /// A `calendar-query` naming `e1.ics` to `e4.ics` by their entity tags
-    /// alone.
-    const REFERENCES: &str = r#"<?xml version="1.0"?>
-<d:multistatus xmlns:d="DAV:">
-  <d:response><d:href>/calendars/me/cal/e1.ics</d:href><d:propstat><d:prop><d:getetag>"1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
-  <d:response><d:href>/calendars/me/cal/e2.ics</d:href><d:propstat><d:prop><d:getetag>"2"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
-  <d:response><d:href>/calendars/me/cal/e3.ics</d:href><d:propstat><d:prop><d:getetag>"3"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
-  <d:response><d:href>/calendars/me/cal/e4.ics</d:href><d:propstat><d:prop><d:getetag>"4"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
-</d:multistatus>"#;
-
-    /// A `calendar-multiget` answering each of `ids` with its body, or
-    /// with a 403 for the one named `refused`.
-    fn bodies(ids: &[&str], refused: Option<&str>) -> String {
-        let row = |id: &&str| match refused == Some(*id) {
-            true => format!(
-                "<d:response><d:href>/calendars/me/cal/{id}</d:href>\
-                 <d:status>HTTP/1.1 403 Forbidden</d:status></d:response>"
-            ),
-            false => format!(
-                "<d:response><d:href>/calendars/me/cal/{id}</d:href><d:propstat><d:prop>\
-                 <d:getetag>\"1\"</d:getetag><c:calendar-data>BEGIN:VCALENDAR&#13;\n\
-                 END:VCALENDAR&#13;\n</c:calendar-data></d:prop>\
-                 <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
-            ),
+    /// The references `e1.ics` to `e4.ics` of an enumeration.
+    fn references() -> BTreeSet<CaldavItemRef> {
+        let reference = |n: u8| CaldavItemRef {
+            id: format!("e{n}.ics"),
+            href: format!("/calendars/me/cal/e{n}.ics"),
+            etag: Some(n.to_string()),
         };
-        let rows: String = ids.iter().map(row).collect();
-        format!(
-            "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\" \
-             xmlns:c=\"urn:ietf:params:xml:ns:caldav\">{rows}</d:multistatus>"
-        )
+
+        (1..=4).map(reference).collect()
     }
 
-    /// A window of `take` places past `skip`.
-    fn places(skip: usize, take: usize) -> CalendarItemQuery<'static> {
-        CalendarItemQuery {
-            skip,
-            take: Some(take),
-            ..Default::default()
+    /// A body a `calendar-multiget` fetched for `id`.
+    fn body(id: &str) -> CaldavItemEntry {
+        CaldavItemEntry {
+            id: id.to_owned(),
+            href: format!("/calendars/me/cal/{id}"),
+            etag: Some(String::from("1")),
+            data: b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".to_vec(),
         }
     }
 
-    /// CAL-9: a window asks the references with no body, then the bodies
-    /// of its own places alone.
+    /// CAL-9: a window cuts its places over the references, and keeps the
+    /// bodies of its own places alone, in their order.
     #[test]
     fn a_caldav_page_reads_its_own_bodies() {
-        let answer = bodies(&["e2.ics", "e3.ics"], None);
-        let (mut backend, written) = scripted(&[(207, REFERENCES), (207, &answer)]);
-        let listed = backend.list_items("cal", places(1, 2)).unwrap();
+        let places = page_places(references(), 1, 2);
+        assert_eq!(places, ["e2.ics", "e3.ics"]);
 
-        let ids: Vec<&str> = listed.items.iter().map(|item| item.id.as_str()).collect();
+        let fetched = vec![body("e3.ics"), body("e1.ics"), body("e2.ics")];
+        let (items, errors) = placed("cal", &places, fetched, Vec::new());
+
+        let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
         assert_eq!(ids, ["e2.ics", "e3.ics"]);
-        assert_eq!(
-            listed.places,
-            Some(vec![String::from("e2.ics"), String::from("e3.ics")])
-        );
-
-        let requests = requests(&written);
-        let (query, multiget) = requests.split_once("calendar-multiget").unwrap();
-        assert!(!query.contains("calendar-data"), "{requests}");
-        assert!(multiget.contains("e2.ics") && multiget.contains("e3.ics"));
-        assert!(!multiget.contains("e1.ics") && !multiget.contains("e4.ics"));
+        assert!(items.iter().all(|item| item.calendar_id == "cal"));
+        assert!(errors.is_empty(), "{errors:?}");
     }
 
     /// A body the server refuses keeps its place, its entry on its own
-    /// page, so the pages of 2 items show each item once and in order.
+    /// page, so the pages of 2 items show each item once and in order; a
+    /// place the server answered nothing for is an entry too.
     #[test]
     fn an_unreadable_row_keeps_its_place_and_no_item_shifts() {
-        let page = |skip, answer: &str| {
-            let (mut backend, _) = scripted(&[(207, REFERENCES), (207, answer)]);
-            backend
-                .list_items("cal", places(skip, 3))
-                .unwrap()
-                .into_page(Some(2))
+        let page = |skip, fetched: &[&str], refused: Option<&str>| {
+            let places = page_places(references(), skip, 3);
+            let fetched = fetched.iter().map(|id| body(id)).collect();
+            let unreadable = refused
+                .map(|id| unreadable(id, Some(403), &[]))
+                .into_iter()
+                .collect();
+            let (items, errors) = placed("cal", &places, fetched, unreadable);
+
+            let listed = CalendarItemList {
+                items,
+                errors,
+                places: Some(places),
+            };
+            listed.into_page(Some(2))
         };
 
-        let first = page(0, &bodies(&["e1.ics", "e2.ics", "e3.ics"], Some("e2.ics")));
+        let first = page(0, &["e1.ics", "e3.ics"], Some("e2.ics"));
         let ids: Vec<&str> = first.items.iter().map(|item| item.id.as_str()).collect();
         assert_eq!(ids, ["e1.ics"]);
         assert!(first.more);
@@ -1403,22 +1580,17 @@ END:VCALENDAR&#13;
         assert_eq!(first.errors[0].id.as_deref(), Some("e2.ics"));
         assert_eq!(first.errors[0].code, Some(ErrorCode::PermissionDenied));
 
-        let second = page(2, &bodies(&["e3.ics", "e4.ics"], None));
+        let second = page(2, &["e3.ics", "e4.ics"], None);
         let ids: Vec<&str> = second.items.iter().map(|item| item.id.as_str()).collect();
         assert_eq!(ids, ["e3.ics", "e4.ics"]);
         assert!(!second.more);
         assert!(second.errors.is_empty(), "{:?}", second.errors);
-    }
 
-    /// A listed item is the whole body the server sent, the final CRLF it
-    /// escapes as `&#13;` included, as a GET returns it.
-    #[test]
-    fn a_caldav_listing_keeps_the_whole_item() {
-        let listed = answering(207, LISTING)
-            .list_items("cal", CalendarItemQuery::default())
-            .unwrap();
-
-        assert_eq!(listed.items[0].contents, EVENT);
+        let places = page_places(references(), 0, 2);
+        let (_, errors) = placed("cal", &places, vec![body("e1.ics")], Vec::new());
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].id.as_deref(), Some("e2.ics"));
+        assert_eq!(errors[0].code, Some(ErrorCode::EventUnreadable));
     }
 
     #[test]

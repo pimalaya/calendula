@@ -8,7 +8,7 @@
 //! base URL, and the connection opens at the first request, through the
 //! proxy the account names.
 
-use std::path::PathBuf;
+use std::{error::Error, path::PathBuf};
 
 use anyhow::{Result, anyhow};
 use io_free::run::Run;
@@ -28,6 +28,7 @@ use crate::{
     cli::resolve_account,
     config::{GcalConfig, default_gcal_alpn},
     error::{ErrorCode, recoded},
+    shared::refusal::Refusal,
 };
 
 /// A Calendar client bundled with the merged runtime [`Account`], for the
@@ -100,32 +101,6 @@ impl GcalClient {
     }
 }
 
-#[cfg(test)]
-impl GcalClient {
-    /// A client over `script` sending `token`, for an account of no
-    /// defaults.
-    pub fn scripted(script: crate::http_script::Script, token: &str) -> Self {
-        let (app, session) = scripted(script, token);
-
-        Self {
-            app,
-            session,
-            name: String::new(),
-            account: Account::default(),
-        }
-    }
-}
-
-/// A catalogue over `script` and a session sending `token`, its idle
-/// connections reused unchecked so that each read takes the next canned
-/// response.
-#[cfg(test)]
-pub fn scripted(script: crate::http_script::Script, token: &str) -> (App<'static>, GcalSession) {
-    let mut session = GcalSession::new(SecretString::from(format!("Bearer {token}")));
-    session.layer.probe = false;
-    (App::scripted(script), session)
-}
-
 /// Loads the configuration, picks the active account, then opens the
 /// client.
 ///
@@ -175,7 +150,7 @@ pub fn connect(
 
 /// The code of a Calendar refusal in an error chain: [`google_code`]'s,
 /// else a 412 `precondition-failed`.
-pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
+pub(crate) fn refusal_code(cause: &(dyn Error + 'static)) -> Option<ErrorCode> {
     let err = cause.downcast_ref::<GcalSendError>()?.api()?;
 
     match err.status {
@@ -269,12 +244,10 @@ fn squeeze(text: &str) -> String {
 /// The refusal of a Calendar API error in a chain, for the `gcal`
 /// commands: the status, the first reason and the message Google
 /// answered.
-pub(crate) fn refusal(
-    cause: &(dyn std::error::Error + 'static),
-) -> Option<crate::shared::refusal::Refusal> {
+pub(crate) fn refusal(cause: &(dyn Error + 'static)) -> Option<Refusal> {
     let err = cause.downcast_ref::<GcalSendError>()?.api()?;
 
-    Some(crate::shared::refusal::Refusal {
+    Some(Refusal {
         status: Some(err.status),
         reason: err.reasons.first().cloned(),
         message: err.message.clone(),

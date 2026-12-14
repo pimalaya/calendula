@@ -5,7 +5,9 @@
 //! on the terminal, and reading and writing a vdir store, whose writes draw
 //! random file names.
 
-io_free::app! {
+use io_free::app;
+
+app! {
     fs: io_fs_std;
     env: io_env_std;
     process: io_process_std;

@@ -11,7 +11,7 @@ use pimalaya_cli::{fields::Fields, printer::Printer, sanitize};
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::msgraph::client::MsgraphClient;
+use crate::{msgraph::client::MsgraphClient, shared::raw_json::RawRead};
 
 /// GET the signed-in user (Graph `/me`).
 ///
@@ -26,7 +26,7 @@ impl MsgraphProfileGetCommand {
             .map(|user| MsgraphProfileGetOutput(user).to_string())
             .unwrap_or_default();
 
-        printer.out(crate::shared::raw_json::RawRead { value, text })
+        printer.out(RawRead { value, text })
     }
 }
 

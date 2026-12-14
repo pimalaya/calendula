@@ -69,9 +69,6 @@ impl MsgraphEventListCommand {
         }
         .response;
 
-        printer.out(MsgraphEventsOutput {
-            events: page.value,
-            next_page: page.next_link,
-        })
+        printer.out(MsgraphEventsOutput::from(page))
     }
 }

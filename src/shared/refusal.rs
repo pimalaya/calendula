@@ -115,8 +115,13 @@ pub fn refusal_of(readers: &[Reader], err: &Error) -> Option<Refusal> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        error::Error,
+        fmt::{Display, Formatter},
+    };
+
     use anyhow::anyhow;
-    use pimalaya_cli::printer::CapturePrinter;
+    use pimalaya_cli::{error, printer::CapturePrinter};
     use serde_json::json;
 
     use crate::shared::refusal::{Reader, Refusal, print};
@@ -124,15 +129,15 @@ mod tests {
     #[derive(Debug)]
     struct Refused;
 
-    impl std::fmt::Display for Refused {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    impl Display for Refused {
+        fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
             f.write_str("refused")
         }
     }
 
-    impl std::error::Error for Refused {}
+    impl Error for Refused {}
 
-    fn reader(cause: &(dyn std::error::Error + 'static)) -> Option<Refusal> {
+    fn reader(cause: &(dyn Error + 'static)) -> Option<Refusal> {
         cause.downcast_ref::<Refused>().map(|_| Refusal {
             status: Some(404),
             reason: Some("notFound".into()),
@@ -150,7 +155,7 @@ mod tests {
 
         let err = anyhow::Error::from(Refused).context("Cannot get label");
         let err = print(&mut printer, readers, Err(err)).unwrap_err();
-        assert!(pimalaya_cli::error::partial_outcome_of(&err).is_some());
+        assert!(error::partial_outcome_of(&err).is_some());
 
         let refusal = json!({
             "refusal": {

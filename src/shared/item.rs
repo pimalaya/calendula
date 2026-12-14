@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use base64_codec::codec::Base64Codec;
 use chrono::{Datelike, NaiveDate};
 use ical::component::IcalComponentKind;
-use jiff::tz::TimeZone;
+use jiff::{civil::Date, tz::TimeZone};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +26,9 @@ use crate::{
     error::ItemError,
     shared::event::{Event, list::local_zone},
 };
+
+#[cfg(any(feature = "vdir", feature = "msgraph", feature = "pimdir"))]
+use jiff::fmt::strtime;
 
 /// A calendar object resource: one iCalendar file.
 ///
@@ -406,7 +409,7 @@ impl CalendarTimeRange {
 /// The UTC instant of midnight starting `day` in `zone`, as an iCalendar
 /// UTC date-time.
 fn midnight(day: NaiveDate, zone: &TimeZone) -> Result<String> {
-    let date = jiff::civil::Date::new(day.year() as i16, day.month() as i8, day.day() as i8)
+    let date = Date::new(day.year() as i16, day.month() as i8, day.day() as i8)
         .with_context(|| format!("Cannot read the day {day}"))?;
     let instant = date
         .to_zoned_datetime(zone.clone())
@@ -419,7 +422,7 @@ fn midnight(day: NaiveDate, zone: &TimeZone) -> Result<String> {
 /// own leading digits when it does not read as a UTC date-time.
 #[cfg(any(feature = "vdir", feature = "msgraph", feature = "pimdir"))]
 fn bound_day(bound: &str, zone: &TimeZone) -> String {
-    match jiff::fmt::strtime::parse("%Y%m%dT%H%M%SZ", bound).and_then(|tm| tm.to_timestamp()) {
+    match strtime::parse("%Y%m%dT%H%M%SZ", bound).and_then(|tm| tm.to_timestamp()) {
         Ok(instant) => instant
             .to_zoned_datetime(zone.clone())
             .strftime("%Y%m%d")
@@ -430,7 +433,7 @@ fn bound_day(bound: &str, zone: &TimeZone) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::shared::item::*;
 
     #[test]
     fn a_day_range_maps_to_an_exclusive_upper_bound() {

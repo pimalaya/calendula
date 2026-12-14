@@ -9,12 +9,19 @@ use ical::{
     prop::summary::SUMMARY,
     tree::cst::IcalCst,
 };
-use io_webdav::rfc4791::item::CaldavItemEntry;
+use io_webdav::{
+    rfc4791::item::{CaldavItemEntry, list::CaldavItemListOk, multiget::CaldavItemMultigetOk},
+    rfc4918::typed::WebdavUnreadableEntry,
+};
 use pimalaya_cli::{columns::Columns, error::ItemErrors, sanitize};
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::{error::ItemError, shared::item::ItemContents};
+use crate::{
+    caldav::backend::unreadable_row,
+    error::{ErrorCode, ItemError},
+    shared::item::ItemContents,
+};
 
 /// Items returned by a `query` or `multiget` REPORT.
 ///
@@ -48,6 +55,44 @@ pub struct EntryRow {
     /// The first `SUMMARY` of the item, for the text output only.
     #[serde(skip)]
     pub summary: Option<String>,
+}
+
+impl CaldavItemEntriesOutput {
+    /// What a `calendar-query` prints of what it listed: each row the
+    /// server answered without the item's data an entry
+    /// ([`unreadable_row`]).
+    pub fn listed(ok: CaldavItemListOk) -> Self {
+        Self {
+            rows: ok.items.into_iter().map(EntryRow::from).collect(),
+            truncated: ok.truncated,
+            errors: ok.unreadable.into_iter().map(unreadable_row).collect(),
+        }
+    }
+
+    /// What a `calendar-multiget` prints of what it fetched: each item
+    /// answered without its data an entry ([`multiget_row`]).
+    pub fn fetched(ok: CaldavItemMultigetOk) -> Self {
+        Self {
+            rows: ok.items.into_iter().map(EntryRow::from).collect(),
+            truncated: false,
+            errors: ok.unreadable.into_iter().map(multiget_row).collect(),
+        }
+    }
+}
+
+/// The entry of an item a multiget named and the server answered without
+/// its data: a row answered 404 or 410 is `event-not-found`, as an item
+/// request is, any other reads as a listing row.
+fn multiget_row(row: WebdavUnreadableEntry) -> ItemError {
+    match row.status {
+        Some(status @ (404 | 410)) => ItemError {
+            id: Some(row.id),
+            code: Some(ErrorCode::EventNotFound),
+            error: format!("The server holds no such item, status {status}"),
+            sources: row.failures.iter().map(ToString::to_string).collect(),
+        },
+        _ => unreadable_row(row),
+    }
 }
 
 impl From<CaldavItemEntry> for EntryRow {
@@ -121,20 +166,19 @@ fn summary(data: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use anyhow::{Result, anyhow};
-    use clap::Parser;
-    use pimalaya_cli::{error::partial_outcome_of, printer::CapturePrinter};
-    use serde_json::{Value, json};
-    use url::Url;
+    use std::collections::BTreeSet;
 
-    use super::{CaldavItemEntriesOutput, EntryRow, summary};
+    use anyhow::anyhow;
+    use io_webdav::{
+        rfc4791::item::{CaldavItemEntry, list::CaldavItemListOk, multiget::CaldavItemMultigetOk},
+        rfc4918::typed::WebdavUnreadableEntry,
+    };
+    use pimalaya_cli::error::partial_outcome_of;
+    use serde_json::{Value, json, to_value};
+
     use crate::{
-        caldav::{
-            client::CaldavClient,
-            report::{multiget::CaldavReportMultigetCommand, query::CaldavReportQueryCommand},
-        },
-        error::ItemError,
-        http_script::{self, Script},
+        caldav::report::entries::{CaldavItemEntriesOutput, EntryRow, summary},
+        error::{ItemError, partial_when},
         shared::item::ItemContents,
     };
 
@@ -146,26 +190,16 @@ mod tests {
         assert_eq!(summary(b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"), None);
     }
 
-    /// A client over a CalDAV server answering `body` with a 207, its home
-    /// set already discovered.
-    fn answering(body: &str) -> CaldavClient {
-        let (script, _) = Script::new([http_script::response(207, "application/xml", body)]);
-        let base = Url::parse("https://dav.example.org/").unwrap();
-        let home = base.join("/dav/").unwrap();
-        CaldavClient::from_parts(script, base, Some(home))
-    }
-
-    /// The JSON a command printed and the exit status it ends with: 0, or
+    /// The JSON `output` prints and the exit status it ends with: 0, or
     /// the status of its partial outcome.
-    fn run(execute: impl FnOnce(&mut CapturePrinter) -> Result<()>) -> (Value, i32) {
-        let mut printer = CapturePrinter::default();
-        let status = match execute(&mut printer) {
+    fn run(output: CaldavItemEntriesOutput) -> (Value, i32) {
+        let status = match partial_when(&output.errors) {
             Ok(()) => 0,
             Err(err) => partial_outcome_of(&err)
                 .expect("a partial outcome")
                 .status(),
         };
-        (printer.into_single().unwrap(), status)
+        (to_value(output).unwrap(), status)
     }
 
     /// The `(id, code, error, sources)` of each entry of `json`'s errors.
@@ -178,46 +212,38 @@ mod tests {
         errors.iter().map(fields).collect()
     }
 
-    const E1: &str = r#"
-  <d:response>
-    <d:href>/dav/cal/e1.ics</d:href>
-    <d:propstat>
-      <d:prop>
-        <d:getetag>"e1"</d:getetag>
-        <c:calendar-data>BEGIN:VCALENDAR&#13;
-VERSION:2.0&#13;
-BEGIN:VEVENT&#13;
-UID:e1&#13;
-SUMMARY:Standup&#13;
-END:VEVENT&#13;
-END:VCALENDAR&#13;
-</c:calendar-data>
-      </d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>"#;
+    /// The item `e1.ics` as io-webdav reads it.
+    fn e1() -> CaldavItemEntry {
+        CaldavItemEntry {
+            id: String::from("e1.ics"),
+            href: String::from("/dav/cal/e1.ics"),
+            etag: Some(String::from("e1")),
+            data: b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:e1\r\n\
+                    SUMMARY:Standup\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+                .to_vec(),
+        }
+    }
 
-    const E2_REFUSED: &str = r#"
-  <d:response>
-    <d:href>/dav/cal/e2.ics</d:href>
-    <d:status>HTTP/1.1 403 Forbidden</d:status>
-  </d:response>"#;
-
-    /// A multistatus holding `responses`.
-    fn multistatus(responses: &[&str]) -> String {
-        let open = r#"<?xml version="1.0"?>
-<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">"#;
-        format!("{open}{}\n</d:multistatus>", responses.concat())
+    /// A row the server answered with `status` alone.
+    fn refused(id: &str, status: u16) -> WebdavUnreadableEntry {
+        WebdavUnreadableEntry {
+            id: id.to_owned(),
+            href: format!("/dav/cal/{id}"),
+            status: Some(status),
+            failures: Vec::new(),
+        }
     }
 
     /// Each row a query answered without the item's data is an entry, as
     /// `event list` codes it, the item read printing as an item row does.
     #[test]
     fn a_query_names_the_rows_it_could_not_read() {
-        let body = multistatus(&[E1, E2_REFUSED]);
-
-        let cmd = CaldavReportQueryCommand::try_parse_from(["query", "cal"]).unwrap();
-        let (json, status) = run(|printer| cmd.execute(printer, answering(&body)));
+        let ok = CaldavItemListOk {
+            items: BTreeSet::from([e1()]),
+            truncated: false,
+            unreadable: vec![refused("e2.ics", 403)],
+        };
+        let (json, status) = run(CaldavItemEntriesOutput::listed(ok));
 
         assert_eq!(json["items"][0]["id"], "e1.ics");
         assert_eq!(json["items"][0]["etag"], "e1");
@@ -245,18 +271,14 @@ END:VCALENDAR&#13;
     /// An id the server does not hold is `event-not-found`.
     #[test]
     fn a_multiget_names_the_items_it_could_not_read() {
-        let e9 = r#"
-  <d:response>
-    <d:href>/dav/cal/e9.ics</d:href>
-    <d:status>HTTP/1.1 404 Not Found</d:status>
-  </d:response>"#;
-        let body = multistatus(&[E1, e9]);
-
-        let argv = ["multiget", "cal", "e1.ics", "e9.ics"];
-        let cmd = CaldavReportMultigetCommand::try_parse_from(argv).unwrap();
-        let (json, status) = run(|printer| cmd.execute(printer, answering(&body)));
+        let ok = CaldavItemMultigetOk {
+            items: vec![e1()],
+            unreadable: vec![refused("e9.ics", 404)],
+        };
+        let (json, status) = run(CaldavItemEntriesOutput::fetched(ok));
 
         assert_eq!(json["items"][0]["id"], "e1.ics");
+        assert_eq!(json["truncated"], false);
         assert_eq!(
             entries(&json),
             [json!([
@@ -267,6 +289,14 @@ END:VCALENDAR&#13;
             ])]
         );
         assert_eq!(status, 3);
+
+        let ok = CaldavItemMultigetOk {
+            items: vec![e1()],
+            unreadable: Vec::new(),
+        };
+        let (json, status) = run(CaldavItemEntriesOutput::fetched(ok));
+        assert_eq!(json["errors"], json!([]));
+        assert_eq!(status, 0);
     }
 
     /// The errors print last, after the table, the truncation and one

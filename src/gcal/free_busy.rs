@@ -22,7 +22,7 @@ use serde::Serialize;
 
 use crate::{
     gcal::{client::GcalClient, render},
-    shared::item::CalendarTimeRange,
+    shared::{item::CalendarTimeRange, raw_json::RawRead},
 };
 
 /// Query when calendars are busy over a window.
@@ -92,7 +92,7 @@ impl GcalFreeBusyCommand {
             .collect();
 
         let text = GcalFreeBusyOutput { rows }.to_string();
-        printer.out(crate::shared::raw_json::RawRead { value, text })
+        printer.out(RawRead { value, text })
     }
 }
 
@@ -177,7 +177,7 @@ impl fmt::Display for GcalFreeBusyOutput {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::gcal::free_busy::*;
 
     /// A calendar Google could not answer for prints its reasons.
     #[test]

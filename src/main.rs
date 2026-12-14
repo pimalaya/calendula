@@ -232,16 +232,6 @@ mod config;
 mod error;
 #[cfg(feature = "gcal")]
 mod gcal;
-#[cfg(all(
-    test,
-    any(
-        feature = "caldav",
-        feature = "jmap",
-        feature = "gcal",
-        feature = "msgraph"
-    )
-))]
-mod http_script;
 #[cfg(feature = "jmap")]
 mod jmap;
 mod json_schema;

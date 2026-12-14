@@ -4,6 +4,7 @@
 //! local catalogue io-vdir's operations run on, beside the home directory.
 
 use std::{
+    error::Error,
     fs,
     path::{Component, Path, PathBuf},
 };
@@ -131,7 +132,7 @@ pub fn build_vdir_client(
 
 /// The code of a vdir failure in an error chain: an item id naming no file
 /// of the collection, or naming none it could, is `event-not-found`.
-pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
+pub(crate) fn refusal_code(cause: &(dyn Error + 'static)) -> Option<ErrorCode> {
     let locate = match cause.downcast_ref::<VdirClientError>()? {
         VdirClientError::ItemLocate(err)
         | VdirClientError::ItemGet(VdirItemGetError::Locate(err))

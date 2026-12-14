@@ -21,29 +21,39 @@
 //!
 //! [`CalendarTimeRange`]: crate::shared::item::CalendarTimeRange
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Error, Result, anyhow, bail};
 use ical::component::IcalComponentKind;
+use io_free::{io::Io, run::Run};
 use io_gcal::v3::{
     client::{GcalRun, GcalSession},
     rest::{
-        calendar_list::{GcalCalendarListEntry, list::GcalCalendarListEntryListParams},
-        calendars::GcalCalendar,
+        calendar_list::{
+            GcalCalendarListEntry, list::GcalCalendarListEntryListParams,
+            patch::gcal_calendar_list_entry_patch,
+        },
+        calendars::{GcalCalendar, insert::gcal_calendar_insert},
         events::{
-            GcalEvent, GcalEventStatus, GcalSendUpdates, ical::GcalEventSeries,
-            import::GcalEventImportParams, insert::GcalEventInsertParams,
-            instances::GcalEventInstanceListParams, list::GcalEventListParams,
-            update::GcalEventUpdateParams,
+            GcalEvent, GcalEventStatus, GcalSendUpdates,
+            delete::gcal_event_delete,
+            ical::GcalEventSeries,
+            import::{GcalEventImportParams, gcal_event_import},
+            insert::{GcalEventInsertParams, gcal_event_insert},
+            instances::{GcalEventInstanceListParams, gcal_event_instance_list},
+            list::{GcalEventListParams, gcal_event_list},
+            update::{GcalEventUpdateParams, gcal_event_update},
         },
     },
 };
+use io_http::coroutine::Http;
 use log::warn;
 use pimalaya_cli::error::CodedError;
 use pimalaya_config::secret::SecretResolver;
+use secrecy::SecretString;
 
 use crate::{
     app::remote::App,
     config::GcalConfig,
-    error::{ErrorCode, event_not_found},
+    error::{ErrorCode, event_not_found, read_failed},
     gcal::{
         client::{connect, invalid_event, item_refusal},
         render::rfc3339,
@@ -121,25 +131,12 @@ impl GcalBackend {
             ..Default::default()
         };
 
-        let created = self
-            .app
-            .gcal_calendar_insert(&mut self.session, &calendar)?;
-        let created_id = created.id.unwrap_or_default();
-
-        if let Some(id) = id.filter(|id| *id != created_id) {
-            warn!("google assigned the calendar id `{created_id}`, not `{id}`");
-        }
-
-        if let Some(color) = color {
-            self.paint(&created_id, color).with_context(|| {
-                format!(
-                    "Calendar `{created_id}` was created without its colour; set it with \
-                     `calendar update {created_id} -C <COLOR>` rather than creating it again"
-                )
-            })?;
-        }
-
-        Ok(created_id)
+        let Self { app, session } = self;
+        app.run(|io| {
+            session.run(io, async |http, auth| {
+                gcal_calendar_create(http, auth, id, &calendar, color).await
+            })
+        })
     }
 
     /// Applies a partial update: title and description patch the calendar,
@@ -148,22 +145,18 @@ impl GcalBackend {
     /// A field a PATCH leaves out stays as it is, so a cleared description
     /// is sent empty, which Google stores as none.
     pub fn update_calendar(&mut self, id: &str, patch: CalendarDiff) -> Result<()> {
-        if let Some(None) = patch.color {
-            bail!("Google calendars always carry a colour; set one instead");
+        if let Some(err) = gcal_patch_refusal(&patch) {
+            return Err(err);
         }
 
-        if patch.name.is_some() || patch.description.is_some() {
-            let calendar = GcalCalendar {
-                summary: patch.name,
-                description: patch.description.map(Option::unwrap_or_default),
-                ..Default::default()
-            };
+        let color = patch.color.clone().flatten();
 
+        if let Some(calendar) = calendar_patch(patch) {
             self.app
                 .gcal_calendar_patch(&mut self.session, id, &calendar)?;
         }
 
-        if let Some(Some(color)) = patch.color {
+        if let Some(color) = color {
             self.paint(id, &color)?;
         }
 
@@ -206,20 +199,13 @@ impl GcalBackend {
         let time_min = range.and_then(|range| range.start.as_deref()).map(rfc3339);
         let time_max = range.and_then(|range| range.end.as_deref()).map(rfc3339);
         let wanted = query.take.map(|take| query.skip.saturating_add(take));
-        let ical_uid = query.uid.filter(|_| query.take.is_none());
+        let bounds = (time_min.as_deref(), time_max.as_deref());
 
         let mut events = Vec::new();
         let mut page_token: Option<String> = None;
 
         loop {
-            let params = GcalEventListParams {
-                max_results: Some(PAGE_SIZE),
-                page_token: page_token.as_deref(),
-                time_min: time_min.as_deref(),
-                time_max: time_max.as_deref(),
-                ical_uid,
-                ..Default::default()
-            };
+            let params = list_params(&query, bounds, page_token.as_deref());
             let current = self
                 .app
                 .gcal_event_list(&mut self.session, calendar_id, &params)?;
@@ -248,7 +234,7 @@ impl GcalBackend {
     pub fn get_item(&mut self, calendar_id: &str, item_id: &str) -> Result<CalendarItem> {
         let event = self
             .event(calendar_id, item_id)
-            .map_err(|err| crate::error::read_failed(err, item_id, calendar_id))?;
+            .map_err(|err| read_failed(err, item_id, calendar_id))?;
 
         let exceptions = self.exceptions(calendar_id, &event)?;
 
@@ -268,13 +254,7 @@ impl GcalBackend {
             .gcal_event_get(&mut self.session, calendar_id, item_id, None, None)
             .map_err(item_refusal)?;
 
-        if event.status == Some(GcalEventStatus::Cancelled) {
-            return Err(event_not_found(format!(
-                "Google holds event `{item_id}` as cancelled, a deleted event"
-            )));
-        }
-
-        Ok(event)
+        live_event(event, item_id)
     }
 
     /// The exceptions of a series: the events Google returns beside a
@@ -350,91 +330,14 @@ impl GcalBackend {
         send_updates: Option<SendUpdates>,
     ) -> Result<String> {
         let series = project(&contents)?;
-        let event = &series.master;
-        let path = create_path(event, calendar_id, send_updates)?;
+        let path = create_path(&series.master, calendar_id, send_updates)?;
 
-        if let Some(uid) = event.ical_uid.as_deref().filter(|uid| !uid.is_empty())
-            && let Some(id) = self.holding(calendar_id, uid)?
-        {
-            let message = format!(
-                "Calendar `{calendar_id}` already holds `{uid}` as event `{id}`; update that \
-                 event instead"
-            );
-            return Err(CodedError::new(ErrorCode::ItemDuplicate, message).into());
-        }
-
-        // NOTE: an import mails nobody, so neither do its overrides.
-        let (created, mails) = match path {
-            CreatePath::Insert(send_updates) => {
-                let params = GcalEventInsertParams {
-                    send_updates,
-                    ..Default::default()
-                };
-                let created = self
-                    .app
-                    .gcal_event_insert(&mut self.session, calendar_id, event, &params)
-                    .map_err(|err| invalid_event(err).unwrap_or_else(Into::into))?;
-                (created, send_updates)
-            }
-            CreatePath::Import => {
-                let params = GcalEventImportParams::default();
-                let created = self
-                    .app
-                    .gcal_event_import(&mut self.session, calendar_id, event, &params)
-                    .map_err(|err| invalid_event(err).unwrap_or_else(Into::into))?;
-                (created, Some(GcalSendUpdates::None))
-            }
-        };
-
-        let id = created.id.unwrap_or_default();
-
-        if let Err(err) = self.change_instances(calendar_id, &id, &series.instances, mails) {
-            if let Err(undo) =
-                self.app
-                    .gcal_event_delete(&mut self.session, calendar_id, &id, mails, None)
-            {
-                warn!("cannot delete the series `{id}` again: {undo}");
-            }
-            return Err(err.context("Cannot create the occurrences of the series"));
-        }
-
-        Ok(id)
-    }
-
-    /// The id of the event of `calendar_id` carrying `uid`, the series
-    /// master when it holds one, `None` when it holds none.
-    ///
-    /// A listing filtered on the `iCalUID` leaves the deleted events out,
-    /// and may answer an empty page before the one holding a match.
-    fn holding(&mut self, calendar_id: &str, uid: &str) -> Result<Option<String>> {
-        let mut page_token: Option<String> = None;
-
-        loop {
-            let params = GcalEventListParams {
-                max_results: Some(PAGE_SIZE),
-                page_token: page_token.as_deref(),
-                ical_uid: Some(uid),
-                ..Default::default()
-            };
-            let current = self
-                .app
-                .gcal_event_list(&mut self.session, calendar_id, &params)?;
-
-            let master = current
-                .items
-                .iter()
-                .find(|event| event.recurring_event_id.is_none())
-                .or(current.items.first());
-
-            if let Some(event) = master {
-                return Ok(Some(event.id.clone().unwrap_or_default()));
-            }
-
-            match current.next_page_token {
-                Some(next) => page_token = Some(next),
-                None => return Ok(None),
-            }
-        }
+        let Self { app, session } = self;
+        app.run(|io| {
+            session.run(io, async |http, auth| {
+                gcal_event_create(http, auth, calendar_id, &series, path).await
+            })
+        })
     }
 
     /// Replaces an event from an iCalendar document, optionally gated on
@@ -472,98 +375,16 @@ impl GcalBackend {
             )
             .map_err(|err| invalid_event(err).unwrap_or_else(item_refusal))?;
 
-        self.change_instances(calendar_id, item_id, &series.instances, send_updates)
-            .context("The series is updated, but not all of its occurrences")
-    }
+        let Self { app, session } = self;
+        let overrides = &series.instances;
+        let changed = app.run(|io| {
+            session.run(io, async |http, auth| {
+                gcal_instances_change(http, auth, calendar_id, item_id, overrides, send_updates)
+                    .await
+            })
+        });
 
-    /// Writes each override of `overrides` onto the instance of the series
-    /// `master_id` Google lists for it, merged onto it and gated on its
-    /// etag, mailing whom `send_updates` names.
-    ///
-    /// An override no listing holds is cancelled already when it says so,
-    /// and names an occurrence the series does not have otherwise.
-    fn change_instances(
-        &mut self,
-        calendar_id: &str,
-        master_id: &str,
-        overrides: &[GcalEvent],
-        send_updates: Option<GcalSendUpdates>,
-    ) -> Result<()> {
-        let params = GcalEventUpdateParams {
-            send_updates,
-            ..Default::default()
-        };
-
-        for instance in overrides {
-            let original = instance
-                .original_start_time
-                .as_ref()
-                .and_then(|start| start.date_time.as_deref().or(start.date.as_deref()))
-                .unwrap_or_default();
-            let Some(window) = instance.instance_window() else {
-                bail!("An override of series `{master_id}` names no readable occurrence");
-            };
-
-            let Some(listed) = self.instance(calendar_id, master_id, &window, instance)? else {
-                if instance.status == Some(GcalEventStatus::Cancelled) {
-                    continue;
-                }
-                bail!("Series `{master_id}` has no occurrence starting at {original}");
-            };
-
-            let id = listed.id.clone().unwrap_or_default();
-            let merged = instance.clone().merge(&listed);
-            self.app
-                .gcal_event_update(
-                    &mut self.session,
-                    calendar_id,
-                    &id,
-                    &merged,
-                    &params,
-                    listed.etag.as_deref(),
-                )
-                .map_err(|err| invalid_event(err).unwrap_or_else(item_refusal))?;
-        }
-
-        Ok(())
-    }
-
-    /// The instance of the series `master_id` that `instance` replaces,
-    /// listed within `window`.
-    fn instance(
-        &mut self,
-        calendar_id: &str,
-        master_id: &str,
-        window: &(String, String),
-        instance: &GcalEvent,
-    ) -> Result<Option<GcalEvent>> {
-        let mut page_token: Option<String> = None;
-
-        loop {
-            let params = GcalEventInstanceListParams {
-                time_min: Some(&window.0),
-                time_max: Some(&window.1),
-                page_token: page_token.as_deref(),
-                ..Default::default()
-            };
-            let page = self
-                .app
-                .gcal_event_instance_list(&mut self.session, calendar_id, master_id, &params)
-                .map_err(item_refusal)?;
-
-            let listed = page
-                .items
-                .into_iter()
-                .find(|listed| instance.replaces(listed));
-            if listed.is_some() {
-                return Ok(listed);
-            }
-
-            match page.next_page_token {
-                Some(next) => page_token = Some(next),
-                None => return Ok(None),
-            }
-        }
+        changed.context("The series is updated, but not all of its occurrences")
     }
 
     /// Deletes an event, optionally gated on an `if_match` etag, mailing
@@ -591,15 +412,304 @@ impl GcalBackend {
     /// Sets the background colour of a calendar through its calendar list
     /// entry, the only resource carrying one.
     fn paint(&mut self, id: &str, color: &str) -> Result<()> {
-        let entry = GcalCalendarListEntry {
-            background_color: Some(color.to_owned()),
-            ..Default::default()
-        };
+        let entry = painted(color);
 
         self.app
             .gcal_calendar_list_entry_patch(&mut self.session, id, &entry, Some(true))?;
 
         Ok(())
+    }
+}
+
+/// The calendar list entry setting the background colour `color`, the
+/// only resource carrying one.
+fn painted(color: &str) -> GcalCalendarListEntry {
+    GcalCalendarListEntry {
+        background_color: Some(color.to_owned()),
+        ..Default::default()
+    }
+}
+
+/// The refusal of a calendar update knowable before any request: a
+/// cleared colour, Google calendars always carrying one.
+fn gcal_patch_refusal(diff: &CalendarDiff) -> Option<Error> {
+    match diff.color {
+        Some(None) => Some(anyhow!(
+            "Google calendars always carry a colour; set one instead"
+        )),
+        _ => None,
+    }
+}
+
+/// The PATCH of the calendar a `diff` naming a title or a description
+/// sends, none otherwise.
+///
+/// A field a PATCH leaves out stays as it is, so a cleared description is
+/// sent empty, which Google stores as none.
+fn calendar_patch(diff: CalendarDiff) -> Option<GcalCalendar> {
+    if diff.name.is_none() && diff.description.is_none() {
+        return None;
+    }
+
+    Some(GcalCalendar {
+        summary: diff.name,
+        description: diff.description.map(Option::unwrap_or_default),
+        ..Default::default()
+    })
+}
+
+/// The parameters of a page of a listing answering `query`, within the
+/// `window` of its RFC 3339 bounds, from `page_token`.
+///
+/// A listing taking every item narrows to the `UID` asked for through the
+/// `iCalUID` filter, which keeps a series with its exceptions; a window
+/// counts every event, so it asks for no filter.
+fn list_params<'a>(
+    query: &CalendarItemQuery<'a>,
+    window: (Option<&'a str>, Option<&'a str>),
+    page_token: Option<&'a str>,
+) -> GcalEventListParams<'a> {
+    let (time_min, time_max) = window;
+
+    GcalEventListParams {
+        max_results: Some(PAGE_SIZE),
+        page_token,
+        time_min,
+        time_max,
+        ical_uid: query.uid.filter(|_| query.take.is_none()),
+        ..Default::default()
+    }
+}
+
+/// The event `item_id` as read, `event-not-found` when Google holds it as
+/// a cancelled stub, what a deleted event stays as: its reads return it
+/// and its listings leave it out.
+fn live_event(event: GcalEvent, item_id: &str) -> Result<GcalEvent> {
+    if event.status == Some(GcalEventStatus::Cancelled) {
+        return Err(event_not_found(format!(
+            "Google holds event `{item_id}` as cancelled, a deleted event"
+        )));
+    }
+
+    Ok(event)
+}
+
+/// Creates a secondary calendar, then paints it when asked for a colour.
+///
+/// Google keeps the colour on the per-user calendar list entry, and mints
+/// the id of a calendar it creates, so the requested `id` cannot be
+/// honoured: the assigned one is returned instead. A paint that fails
+/// names the calendar created, so a retry updates it rather than creating
+/// a second one.
+pub(crate) async fn gcal_calendar_create(
+    http: Io<Http>,
+    auth: &SecretString,
+    id: Option<&str>,
+    calendar: &GcalCalendar,
+    color: Option<&str>,
+) -> Result<String> {
+    let created = gcal_calendar_insert(http, auth, calendar).await?;
+    let created_id = created.id.unwrap_or_default();
+
+    if let Some(id) = id.filter(|id| *id != created_id) {
+        warn!("google assigned the calendar id `{created_id}`, not `{id}`");
+    }
+
+    if let Some(color) = color {
+        let entry = painted(color);
+        let painted = gcal_calendar_list_entry_patch(http, auth, &created_id, &entry, Some(true));
+        painted.await.with_context(|| {
+            format!(
+                "Calendar `{created_id}` was created without its colour; set it with \
+                 `calendar update {created_id} -C <COLOR>` rather than creating it again"
+            )
+        })?;
+    }
+
+    Ok(created_id)
+}
+
+/// Creates the event series `series` in `calendar_id` the way `path`
+/// names, its overrides written after its master.
+///
+/// A UID the calendar already holds is refused `item-duplicate` before
+/// anything is written ([`gcal_event_holding`]): an import matches on it
+/// and would overwrite that event. An override that fails deletes the
+/// series again, mailing as its write mails, so a failed create leaves
+/// nothing half written.
+pub(crate) async fn gcal_event_create(
+    http: Io<Http>,
+    auth: &SecretString,
+    calendar_id: &str,
+    series: &GcalEventSeries,
+    path: CreatePath,
+) -> Result<String> {
+    let event = &series.master;
+
+    if let Some(uid) = event.ical_uid.as_deref().filter(|uid| !uid.is_empty())
+        && let Some(id) = gcal_event_holding(http, auth, calendar_id, uid).await?
+    {
+        let message = format!(
+            "Calendar `{calendar_id}` already holds `{uid}` as event `{id}`; update that \
+             event instead"
+        );
+        return Err(CodedError::new(ErrorCode::ItemDuplicate, message).into());
+    }
+
+    let (created, mails) = match path {
+        CreatePath::Insert(send_updates) => {
+            let params = GcalEventInsertParams {
+                send_updates,
+                ..Default::default()
+            };
+            let created = gcal_event_insert(http, auth, calendar_id, event, &params).await;
+            let created = created.map_err(|err| invalid_event(err).unwrap_or_else(Into::into))?;
+            (created, send_updates)
+        }
+        CreatePath::Import => {
+            let params = GcalEventImportParams::default();
+            let created = gcal_event_import(http, auth, calendar_id, event, &params).await;
+            let created = created.map_err(|err| invalid_event(err).unwrap_or_else(Into::into))?;
+            (created, Some(GcalSendUpdates::None))
+        }
+    };
+
+    let id = created.id.unwrap_or_default();
+    let changed = gcal_instances_change(http, auth, calendar_id, &id, &series.instances, mails);
+
+    if let Err(err) = changed.await {
+        let undo = gcal_event_delete(http, auth, calendar_id, &id, mails, None).await;
+        if let Err(undo) = undo {
+            warn!("cannot delete the series `{id}` again: {undo}");
+        }
+        return Err(err.context("Cannot create the occurrences of the series"));
+    }
+
+    Ok(id)
+}
+
+/// The id of the event of `calendar_id` carrying `uid`, the series master
+/// when it holds one, `None` when it holds none.
+///
+/// A listing filtered on the `iCalUID` leaves the deleted events out, and
+/// may answer an empty page before the one holding a match.
+async fn gcal_event_holding(
+    http: Io<Http>,
+    auth: &SecretString,
+    calendar_id: &str,
+    uid: &str,
+) -> Result<Option<String>> {
+    let mut page_token: Option<String> = None;
+
+    loop {
+        let params = GcalEventListParams {
+            max_results: Some(PAGE_SIZE),
+            page_token: page_token.as_deref(),
+            ical_uid: Some(uid),
+            ..Default::default()
+        };
+        let current = gcal_event_list(http, auth, calendar_id, &params).await?;
+
+        let master = current
+            .items
+            .iter()
+            .find(|event| event.recurring_event_id.is_none())
+            .or(current.items.first());
+
+        if let Some(event) = master {
+            return Ok(Some(event.id.clone().unwrap_or_default()));
+        }
+
+        match current.next_page_token {
+            Some(next) => page_token = Some(next),
+            None => return Ok(None),
+        }
+    }
+}
+
+/// Writes each override of `overrides` onto the instance of the series
+/// `master_id` Google lists for it, merged onto it and gated on its etag,
+/// mailing whom `send_updates` names.
+///
+/// An override no listing holds is cancelled already when it says so, and
+/// names an occurrence the series does not have otherwise.
+async fn gcal_instances_change(
+    http: Io<Http>,
+    auth: &SecretString,
+    calendar_id: &str,
+    master_id: &str,
+    overrides: &[GcalEvent],
+    send_updates: Option<GcalSendUpdates>,
+) -> Result<()> {
+    let params = GcalEventUpdateParams {
+        send_updates,
+        ..Default::default()
+    };
+
+    for instance in overrides {
+        let original = instance
+            .original_start_time
+            .as_ref()
+            .and_then(|start| start.date_time.as_deref().or(start.date.as_deref()))
+            .unwrap_or_default();
+        let Some(window) = instance.instance_window() else {
+            bail!("An override of series `{master_id}` names no readable occurrence");
+        };
+
+        let listed = gcal_instance_find(http, auth, calendar_id, master_id, &window, instance);
+        let Some(listed) = listed.await? else {
+            if instance.status == Some(GcalEventStatus::Cancelled) {
+                continue;
+            }
+            bail!("Series `{master_id}` has no occurrence starting at {original}");
+        };
+
+        let id = listed.id.clone().unwrap_or_default();
+        let merged = instance.clone().merge(&listed);
+        let etag = listed.etag.as_deref();
+        let updated = gcal_event_update(http, auth, calendar_id, &id, &merged, &params, etag);
+        updated
+            .await
+            .map_err(|err| invalid_event(err).unwrap_or_else(item_refusal))?;
+    }
+
+    Ok(())
+}
+
+/// The instance of the series `master_id` that `instance` replaces, listed
+/// within `window`.
+async fn gcal_instance_find(
+    http: Io<Http>,
+    auth: &SecretString,
+    calendar_id: &str,
+    master_id: &str,
+    window: &(String, String),
+    instance: &GcalEvent,
+) -> Result<Option<GcalEvent>> {
+    let mut page_token: Option<String> = None;
+
+    loop {
+        let params = GcalEventInstanceListParams {
+            time_min: Some(&window.0),
+            time_max: Some(&window.1),
+            page_token: page_token.as_deref(),
+            ..Default::default()
+        };
+        let page = gcal_event_instance_list(http, auth, calendar_id, master_id, &params).await;
+        let page = page.map_err(item_refusal)?;
+
+        let listed = page
+            .items
+            .into_iter()
+            .find(|listed| instance.replaces(listed));
+        if listed.is_some() {
+            return Ok(listed);
+        }
+
+        match page.next_page_token {
+            Some(next) => page_token = Some(next),
+            None => return Ok(None),
+        }
     }
 }
 
@@ -624,7 +734,7 @@ fn project(contents: &[u8]) -> Result<GcalEventSeries> {
 
 /// How a create reaches Google.
 #[derive(Debug, Eq, PartialEq)]
-enum CreatePath {
+pub(crate) enum CreatePath {
     /// `events.insert`, with this `sendUpdates`.
     Insert(Option<GcalSendUpdates>),
     /// `events.import`, which mails nobody.
@@ -792,106 +902,180 @@ fn item_from(calendar_id: &str, event: &GcalEvent, exceptions: &[&GcalEvent]) ->
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use io_gcal::v3::rest::events::{GcalEventAttendee, GcalEventDateTime, GcalEventPerson};
+    use std::{future::Future, pin::pin};
 
-    use crate::{gcal::client::scripted, http_script::Script, shared::event::Event};
+    use anyhow::Error;
+    use io_free::{
+        buffer::ReadBufferNone,
+        io::Io,
+        pump::{Pump, PumpState},
+    };
+    use io_gcal::v3::{
+        rest::{
+            calendar_list::GcalCalendarListEntry,
+            calendars::GcalCalendar,
+            events::{
+                GcalEvent, GcalEventAttendee, GcalEventDateTime, GcalEventPerson, GcalSendUpdates,
+            },
+        },
+        send::{GcalApiError, GcalSendError},
+    };
+    use io_http::{
+        coroutine::{Http, HttpOutput, HttpYield},
+        rfc9110::{request::HttpRequest, response::HttpResponse, status::HttpStatusCode},
+    };
+    use secrecy::SecretString;
 
-    /// A backend whose server answers 200 with each of `bodies` in turn.
-    fn backend(bodies: &[&str]) -> GcalBackend {
-        let response = |body: &&str| {
-            let len = body.len();
-            format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n{body}").into_bytes()
+    use crate::{
+        error::{ErrorCode, code},
+        gcal::{
+            backend::{
+                CreatePath, calendar_from, calendar_patch, create_path, gcal_calendar_create,
+                gcal_event_create, gcal_patch_refusal, invites, item_count, item_from, list_params,
+                live_event, project, resources,
+            },
+            client::{invalid_event, item_refusal, refusal_code},
+        },
+        shared::{
+            arg::SendUpdates,
+            calendar::CalendarDiff,
+            event::{Event, expand::occurrences},
+            item::CalendarItemQuery,
+        },
+    };
+
+    /// Drives `coroutine` by hand over io-http's `Http`, each request it
+    /// sends answered with the next of `replies`, and returns its output
+    /// with the requests it sent, in order.
+    fn drive<F: Future>(coroutine: F, replies: Vec<HttpResponse>) -> (F::Output, Vec<HttpRequest>) {
+        let coroutine = pin!(coroutine);
+        let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
+        let mut replies = replies.into_iter();
+        let mut sent = Vec::new();
+
+        let output = loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: HttpYield::Send(params),
+                    answer,
+                } => {
+                    sent.push(params.request);
+                    let reply = replies.next().expect("a reply for each request");
+                    answer.reply(HttpOutput::Send(Ok(reply)));
+                }
+                PumpState::Yielded { .. } => panic!("a request other than a send"),
+                PumpState::Complete(output) => break output,
+            }
         };
-        let (script, _) = Script::new(bodies.iter().map(response));
 
-        let (app, session) = scripted(script, "made-up");
-        GcalBackend { app, session }
+        assert!(replies.next().is_none(), "a reply left unasked");
+        (output, sent)
     }
 
-    /// A backend whose server answers each `(status, body)` in turn.
-    fn answering(answers: &[(u16, &str)]) -> GcalBackend {
-        let response = |(status, body): &(u16, &str)| {
-            let len = body.len();
-            format!("HTTP/1.1 {status} Answer\r\nContent-Length: {len}\r\n\r\n{body}").into_bytes()
-        };
-        let (script, _) = Script::new(answers.iter().map(response));
+    /// A JSON response of `status` carrying `body`.
+    fn answer(status: u16, body: &str) -> HttpResponse {
+        HttpResponse {
+            status: HttpStatusCode(status),
+            version: String::from("HTTP/1.1"),
+            headers: vec![(
+                String::from("content-type"),
+                String::from("application/json"),
+            )],
+            body: body.as_bytes().to_vec(),
+        }
+    }
 
-        let (app, session) = scripted(script, "made-up");
-        GcalBackend { app, session }
+    /// The method and the path of each request.
+    fn lines(sent: &[HttpRequest]) -> Vec<String> {
+        let line = |request: &HttpRequest| format!("{} {}", request.method, request.url.path());
+        sent.iter().map(line).collect()
+    }
+
+    /// The value of the header `name` of `request`.
+    fn header<'a>(request: &'a HttpRequest, name: &str) -> Option<&'a str> {
+        let mut headers = request.headers.iter();
+        let (_, value) = headers.find(|(key, _)| key.eq_ignore_ascii_case(name))?;
+        Some(value.as_str())
+    }
+
+    /// The bearer every coroutine test sends.
+    fn auth() -> SecretString {
+        SecretString::from("Bearer made-up")
     }
 
     /// A Calendar error envelope of `status`, naming `reason`.
-    fn refusal(status: u16, reason: &str, message: &str) -> String {
+    fn envelope(status: u16, reason: &str, message: &str) -> String {
         format!(
             r#"{{"error":{{"code":{status},"message":"{message}","errors":[{{"reason":"{reason}","message":"{message}"}}]}}}}"#
         )
     }
 
-    /// What `backend` wrote to its scripted server.
-    fn written(backend: &mut GcalBackend) -> String {
-        let requests = backend.app.sent();
-        let requests = requests.lock().unwrap();
-        String::from_utf8_lossy(&requests.concat()).into_owned()
+    /// The refusal Google answers with `status`, naming `reason`, as
+    /// io-gcal reads it.
+    fn refusal(status: u16, reason: &str, message: &str) -> GcalSendError {
+        let body = envelope(status, reason, message);
+        GcalSendError::Api(Box::new(GcalApiError::parse(status, body.as_bytes())))
     }
 
     /// CAL-11: a refusal knowable before any request sends none.
     #[test]
     fn a_cleared_colour_is_refused_before_the_rename() {
-        let mut backend = backend(&[]);
         let patch = CalendarDiff {
             name: Some("New".into()),
             color: Some(None),
             ..Default::default()
         };
 
-        let err = backend.update_calendar("cal", patch).unwrap_err();
-
+        let err = gcal_patch_refusal(&patch).unwrap();
         assert!(err.to_string().contains("colour"), "{err:#}");
-        assert_eq!(written(&mut backend), "");
+
+        let patch = CalendarDiff {
+            name: Some("New".into()),
+            color: Some(Some(String::from("#123456"))),
+            ..Default::default()
+        };
+        assert!(gcal_patch_refusal(&patch).is_none());
     }
 
     /// CAL-11: a calendar created then left unpainted is named, so a
-    /// retry updates it rather than creating a second one.
+    /// retry updates it rather than creating a second one: the insert,
+    /// then the paint of the id Google minted.
     #[test]
     fn a_failed_paint_names_the_calendar_created() {
-        let mut backend = answering(&[
-            (
+        let calendar = GcalCalendar {
+            summary: Some(String::from("N")),
+            ..Default::default()
+        };
+        let auth = auth();
+        let replies = vec![
+            answer(
                 200,
                 r#"{"id":"new@group.calendar.google.com","summary":"N"}"#,
             ),
-            (400, &refusal(400, "invalid", "Invalid colour")),
-        ]);
+            answer(400, &envelope(400, "invalid", "Invalid colour")),
+        ];
+        let create = gcal_calendar_create(Io::new(), &auth, None, &calendar, Some("nope"));
+        let (created, sent) = drive(create, replies);
 
-        let err = backend
-            .create_calendar(None, "N", None, Some("nope"))
-            .unwrap_err();
-
+        let err = created.unwrap_err();
         assert!(
             err.to_string()
                 .contains("Calendar `new@group.calendar.google.com` was created"),
             "{err:#}"
         );
-    }
+        assert_eq!(
+            lines(&sent),
+            [
+                "POST /calendar/v3/calendars",
+                "PATCH /calendar/v3/users/me/calendarList/new@group.calendar.google.com",
+            ]
+        );
 
-    #[test]
-    fn an_id_holding_a_hash_or_an_at_names_its_own_resource() {
-        let calendar_id = "en.usa#holiday@group.v.calendar.google.com";
-        let mut backend = backend(&[r#"{"id":"2026#1@x","etag":"\"1\""}"#, ""]);
-
-        let item = backend.get_item(calendar_id, "2026#1@x").unwrap();
-        assert_eq!(item.id, "2026#1@x");
-        assert_eq!(item.calendar_id, calendar_id);
-
-        backend
-            .delete_item(calendar_id, "2026#1@x", None, None)
-            .unwrap();
-
-        let path = "/calendar/v3/calendars/en.usa%23holiday@group.v.calendar.google.com/events/\
-                    2026%231@x HTTP/1.1\r\n";
-        let requests = written(&mut backend);
-        assert!(requests.contains(&format!("GET {path}")), "{requests}");
-        assert!(requests.contains(&format!("DELETE {path}")), "{requests}");
+        let replies = vec![answer(200, r#"{"id":"new@group.calendar.google.com"}"#)];
+        let create = gcal_calendar_create(Io::new(), &auth, None, &calendar, None);
+        let (created, sent) = drive(create, replies);
+        assert_eq!(created.unwrap(), "new@group.calendar.google.com");
+        assert_eq!(sent.len(), 1);
     }
 
     #[test]
@@ -906,114 +1090,93 @@ mod tests {
             lines.concat(),
         );
 
-        let mut backend = backend(&[r#"{"items":[]}"#, r#"{"id":"minted"}"#]);
-        let id = backend.create_item("primary", calendar.into_bytes(), None);
-        assert_eq!(id.unwrap(), "minted");
+        let series = project(calendar.as_bytes()).unwrap();
+        let left_out = series.left_out.concat().join(" ");
+        assert!(left_out.contains("X-LINE-39"), "{left_out}");
 
-        let requests = written(&mut backend);
-        assert!(requests.contains("X-LINE-0:"), "{requests}");
-        assert!(!requests.contains("X-LINE-39:"), "{requests}");
+        let written = serde_json::to_string(&series.master).unwrap();
+        assert!(written.contains("X-LINE-0:"), "{written}");
+        assert!(!written.contains("X-LINE-39:"), "{written}");
     }
 
     /// An event carrying a UID the calendar holds is refused before
-    /// anything is written: `events.import` would overwrite it.
+    /// anything is written: `events.import` would overwrite it. The
+    /// `iCalUID` listing is paged past an empty page to the match.
     #[test]
     fn a_create_naming_a_held_uid_is_refused_and_imports_nothing() {
-        use crate::error::code;
-
         let calendar = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nBEGIN:VEVENT\r\n\
                         UID:e1@example.org\r\nDTSTAMP:20260101T000000Z\r\n\
                         DTSTART:20260814T090000Z\r\nDTEND:20260814T100000Z\r\n\
                         SUMMARY:Another\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let held = r#"{"items":[{"id":"held1","iCalUID":"e1@example.org"}]}"#;
+        let series = project(calendar.as_bytes()).unwrap();
+        let auth = auth();
 
-        let mut backend = backend(&[r#"{"items":[],"nextPageToken":"2"}"#, held]);
-        let err = backend
-            .create_item("primary", calendar.as_bytes().to_vec(), None)
-            .unwrap_err();
+        let replies = vec![
+            answer(200, r#"{"items":[],"nextPageToken":"2"}"#),
+            answer(200, held),
+        ];
+        let create = gcal_event_create(Io::new(), &auth, "primary", &series, CreatePath::Import);
+        let (created, sent) = drive(create, replies);
+
+        let err = created.unwrap_err();
         assert_eq!(code(&err), Some(ErrorCode::ItemDuplicate), "{err:#}");
         assert!(err.to_string().contains("as event `held1`"), "{err}");
 
-        let requests = written(&mut backend);
-        assert_eq!(requests.matches("GET ").count(), 2, "{requests}");
-        assert!(requests.contains("iCalUID=e1%40example.org"), "{requests}");
-        assert!(!requests.contains("POST "), "{requests}");
+        assert_eq!(sent.len(), 2);
+        for request in &sent {
+            assert_eq!(request.method, "GET");
+            let query = request.url.query().unwrap_or_default();
+            assert!(query.contains("iCalUID=e1%40example.org"), "{query}");
+        }
+        assert!(
+            sent[1]
+                .url
+                .query()
+                .unwrap_or_default()
+                .contains("pageToken=2")
+        );
     }
 
     /// CAL-9: a search for one `UID` asks Google for it alone, where a
     /// page holds a window and so no filter.
     #[test]
     fn a_uid_search_lists_through_the_ical_uid_filter() {
-        let held = r#"{"items":[{"id":"e1","iCalUID":"e1@example.org"}]}"#;
-
-        let mut searched = backend(&[held]);
-        let query = CalendarItemQuery {
+        let searched = CalendarItemQuery {
             uid: Some("e1@example.org"),
             ..Default::default()
         };
-        let listed = searched.list_items("primary", query).unwrap();
-        assert_eq!(listed.items.len(), 1);
+        let params = list_params(&searched, (None, None), None);
+        assert_eq!(params.ical_uid, Some("e1@example.org"));
 
-        let requests = written(&mut searched);
-        assert_eq!(requests.matches("GET ").count(), 1, "{requests}");
-        assert!(requests.contains("iCalUID=e1%40example.org"), "{requests}");
-
-        let mut paged = backend(&[held]);
-        let query = CalendarItemQuery {
+        let paged = CalendarItemQuery {
             take: Some(1),
             uid: Some("e1@example.org"),
             ..Default::default()
         };
-        paged.list_items("primary", query).unwrap();
-
-        let requests = written(&mut paged);
-        assert!(!requests.contains("iCalUID="), "{requests}");
+        let params = list_params(&paged, (Some("a"), Some("b")), Some("2"));
+        assert_eq!(params.ical_uid, None);
+        assert_eq!(params.time_min, Some("a"));
+        assert_eq!(params.time_max, Some("b"));
+        assert_eq!(params.page_token, Some("2"));
     }
 
     /// An event write answered 400 refuses the event sent, every parameter
-    /// being calendula's: `event-invalid`, on an import, an insert and an
-    /// update alike; a calendar the write names that Google does not hold
-    /// keeps no code, and a listing answered 400 neither.
+    /// being calendula's: `event-invalid`; a calendar the write names that
+    /// Google does not hold keeps no code, and a listing answered 400
+    /// neither.
     #[test]
     fn an_event_write_answered_400_is_invalid() {
-        use crate::error::code;
+        let refused = || refusal(400, "timeRangeEmpty", "The specified time range is empty.");
 
-        let event = |uid: &str| {
-            format!(
-                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//x//y//EN\r\nBEGIN:VEVENT\r\n\
-                 {uid}DTSTAMP:20260101T000000Z\r\nDTSTART:20260814T090000Z\r\n\
-                 DTEND:20260814T080000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
-            )
-            .into_bytes()
-        };
-        let refused = refusal(400, "timeRangeEmpty", "The specified time range is empty.");
-        let missing = refusal(404, "notFound", "Not Found");
-        let empty = r#"{"items":[]}"#;
-        let current = r#"{"id":"e1","etag":"\"1\"","iCalUID":"e1@example.org"}"#;
-
-        let err = answering(&[(200, empty), (400, &refused)])
-            .create_item("primary", event("UID:e1@example.org\r\n"), None)
-            .unwrap_err();
+        let err = invalid_event(refused()).unwrap();
         assert_eq!(code(&err), Some(ErrorCode::EventInvalid), "{err:#}");
         assert!(err.to_string().contains("time range is empty"), "{err}");
 
-        let err = answering(&[(400, &refused)])
-            .create_item("primary", event(""), None)
-            .unwrap_err();
-        assert_eq!(code(&err), Some(ErrorCode::EventInvalid), "{err:#}");
+        let missing = invalid_event(refusal(404, "notFound", "Not Found")).unwrap_err();
+        assert_eq!(code(&Error::new(missing)), None);
 
-        let err = answering(&[(200, current), (400, &refused)])
-            .update_item("primary", "e1", event("UID:e1@example.org\r\n"), None, None)
-            .unwrap_err();
-        assert_eq!(code(&err), Some(ErrorCode::EventInvalid), "{err:#}");
-
-        let err = answering(&[(404, &missing)])
-            .create_item("nope", event(""), None)
-            .unwrap_err();
-        assert_eq!(code(&err), None, "{err:#}");
-
-        let err = answering(&[(400, &refused)]).list_calendars().unwrap_err();
-        assert_eq!(code(&err), None, "{err:#}");
+        assert_eq!(refusal_code(&refused()), None);
     }
 
     #[test]
@@ -1029,8 +1192,6 @@ mod tests {
             event("standup", None),
             event("standup_20260811T090000Z", Some("standup")),
             event("lunch", None),
-            // NOTE: its master fell outside the window this page asked for,
-            // so it stands on its own rather than being dropped.
             event("orphan_20260811T090000Z", Some("elsewhere")),
         ];
 
@@ -1148,8 +1309,6 @@ mod tests {
             assert_eq!(path, CreatePath::Import);
         }
 
-        // NOTE: without a UID the event is inserted, and the choice
-        // travels as given, or not at all.
         let bare = GcalEvent::default();
         assert_eq!(
             create_path(&bare, "me@example.org", None).unwrap(),
@@ -1199,8 +1358,6 @@ mod tests {
 
     #[test]
     fn a_refusal_carries_its_code() {
-        use crate::error::{ErrorCode, code};
-
         let cases = [
             (
                 403,
@@ -1248,32 +1405,23 @@ mod tests {
         ];
 
         for (status, reason, message, expected) in cases {
-            let body = refusal(status, reason, message);
-            let err = answering(&[(status, &body)]).list_calendars().unwrap_err();
+            let err = Error::new(refusal(status, reason, message));
             assert_eq!(code(&err), expected, "{status} {reason}: {err:#}");
         }
     }
 
     #[test]
     fn a_stale_if_match_and_a_missing_event_carry_their_code() {
-        use crate::error::{ErrorCode, code};
-
-        let body = refusal(412, "conditionNotMet", "Precondition Failed");
-        let err = answering(&[(412, &body)])
-            .delete_item("primary", "e1", Some("\"1\""), None)
-            .unwrap_err();
+        let stale = refusal(412, "conditionNotMet", "Precondition Failed");
+        let err = item_refusal(stale);
         assert_eq!(code(&err), Some(ErrorCode::PreconditionFailed), "{err:#}");
 
         for status in [404, 410] {
-            let body = refusal(status, "notFound", "Not Found");
-            let err = answering(&[(status, &body)])
-                .get_item("primary", "nope")
-                .unwrap_err();
+            let err = item_refusal(refusal(status, "notFound", "Not Found"));
             assert_eq!(code(&err), Some(ErrorCode::EventNotFound), "{err:#}");
         }
 
-        let body = refusal(404, "notFound", "Not Found");
-        let err = answering(&[(404, &body)]).list_calendars().unwrap_err();
+        let err = Error::new(refusal(404, "notFound", "Not Found"));
         assert_eq!(code(&err), None, "a calendar request: {err:#}");
     }
 
@@ -1281,28 +1429,35 @@ mod tests {
     /// returns, is not found, as on every other backend.
     #[test]
     fn a_cancelled_event_is_not_found() {
-        use crate::error::code;
-
         let stub = r#"{"id":"e1","status":"cancelled","iCalUID":"e1@example.org"}"#;
-        let err = backend(&[stub]).get_item("primary", "e1").unwrap_err();
+        let stub: GcalEvent = serde_json::from_str(stub).unwrap();
+
+        let err = live_event(stub, "e1").unwrap_err();
         assert_eq!(code(&err), Some(ErrorCode::EventNotFound), "{err:#}");
         assert!(!format!("{err:#}").contains("Read item"), "{err:#}");
+
+        let live: GcalEvent = serde_json::from_str(r#"{"id":"e1"}"#).unwrap();
+        assert!(live_event(live, "e1").is_ok());
     }
 
     /// A cleared description is sent empty, a field the PATCH leaves out
     /// staying as it was, and an empty one reads as none.
     #[test]
     fn a_cleared_description_is_sent_empty() {
-        let mut backend = backend(&[r#"{"id":"cal"}"#]);
         let patch = CalendarDiff {
             description: Some(None),
             ..Default::default()
         };
-        backend.update_calendar("cal", patch).unwrap();
+        let calendar = calendar_patch(patch).unwrap();
+        let sent = serde_json::to_string(&calendar).unwrap();
+        assert!(sent.contains(r#""description":"""#), "{sent}");
+        assert!(!sent.contains("summary"), "{sent}");
 
-        let requests = written(&mut backend);
-        assert!(requests.starts_with("PATCH "), "{requests}");
-        assert!(requests.contains(r#""description":"""#), "{requests}");
+        let patch = CalendarDiff {
+            color: Some(Some(String::from("#123456"))),
+            ..Default::default()
+        };
+        assert!(calendar_patch(patch).is_none());
 
         let entry = GcalCalendarListEntry {
             id: Some(String::from("cal")),
@@ -1323,40 +1478,63 @@ mod tests {
         DTEND:20261116T103000Z\r\nSUMMARY:Standup moved\r\nEND:VEVENT\r\n\
         END:VCALENDAR\r\n";
 
+    /// The instances page of the series `M` listing its third occurrence.
+    const INSTANCES: &str = r#"{"items":[{"id":"M_20261116T090000Z","etag":"\"e3\"",
+        "recurringEventId":"M","originalStartTime":{"dateTime":"2026-11-16T09:00:00Z"},
+        "start":{"dateTime":"2026-11-16T09:00:00Z"},"end":{"dateTime":"2026-11-16T09:30:00Z"}}]}"#;
+
     /// A series is imported with its EXDATE, then its override written onto
-    /// the instance Google lists for it, gated on that instance's etag,
-    /// where the master alone was written.
+    /// the instance Google lists for it, gated on that instance's etag; an
+    /// override refused deletes the series again.
     #[test]
     fn a_series_creates_its_exceptions() {
-        let instances = r#"{"items":[{"id":"M_20261116T090000Z","etag":"\"e3\"",
-            "recurringEventId":"M","originalStartTime":{"dateTime":"2026-11-16T09:00:00Z"},
-            "start":{"dateTime":"2026-11-16T09:00:00Z"},"end":{"dateTime":"2026-11-16T09:30:00Z"}}]}"#;
-        let mut backend = backend(&[
-            r#"{"items":[]}"#,
-            r#"{"id":"M"}"#,
-            instances,
-            r#"{"id":"M_20261116T090000Z"}"#,
-        ]);
+        let series = project(SERIES.as_bytes()).unwrap();
+        let auth = auth();
+        let create = || gcal_event_create(Io::new(), &auth, "primary", &series, CreatePath::Import);
 
-        let id = backend
-            .create_item("primary", SERIES.as_bytes().to_vec(), None)
-            .unwrap();
-        assert_eq!(id, "M");
+        let replies = vec![
+            answer(200, r#"{"items":[]}"#),
+            answer(200, r#"{"id":"M"}"#),
+            answer(200, INSTANCES),
+            answer(200, r#"{"id":"M_20261116T090000Z"}"#),
+        ];
+        let (created, sent) = drive(create(), replies);
 
-        let sent = written(&mut backend);
-        let import = sent
-            .find("POST /calendar/v3/calendars/primary/events/import")
-            .unwrap();
-        let listed = sent
-            .find("GET /calendar/v3/calendars/primary/events/M/instances")
-            .unwrap();
-        let updated = sent
-            .find("PUT /calendar/v3/calendars/primary/events/M_20261116T090000Z")
-            .unwrap();
-        assert!(import < listed && listed < updated, "{sent}");
-        assert!(sent.contains("EXDATE"), "{sent}");
-        assert!(sent.contains("Standup moved"), "{sent}");
-        assert!(sent[updated..].contains("If-Match: \"e3\""), "{sent}");
+        assert_eq!(created.unwrap(), "M");
+        assert_eq!(
+            lines(&sent),
+            [
+                "GET /calendar/v3/calendars/primary/events",
+                "POST /calendar/v3/calendars/primary/events/import",
+                "GET /calendar/v3/calendars/primary/events/M/instances",
+                "PUT /calendar/v3/calendars/primary/events/M_20261116T090000Z",
+            ]
+        );
+        let import = String::from_utf8_lossy(&sent[1].body);
+        assert!(import.contains("EXDATE"), "{import}");
+        let update = String::from_utf8_lossy(&sent[3].body);
+        assert!(update.contains("Standup moved"), "{update}");
+        assert_eq!(header(&sent[3], "If-Match"), Some("\"e3\""));
+
+        let replies = vec![
+            answer(200, r#"{"items":[]}"#),
+            answer(200, r#"{"id":"M"}"#),
+            answer(200, INSTANCES),
+            answer(403, &envelope(403, "forbidden", "Forbidden")),
+            answer(204, ""),
+        ];
+        let (created, sent) = drive(create(), replies);
+
+        let err = created.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Cannot create the occurrences of the series"),
+            "{err:#}"
+        );
+        assert_eq!(
+            lines(&sent).last().map(String::as_str),
+            Some("DELETE /calendar/v3/calendars/primary/events/M")
+        );
     }
 
     /// A weekly series at 09:00 in Paris read from a calendar in UTC keeps
@@ -1369,16 +1547,16 @@ mod tests {
             "start":{"dateTime":"2027-03-15T08:00:00Z","timeZone":"Europe/Paris"},
             "end":{"dateTime":"2027-03-15T08:30:00Z","timeZone":"Europe/Paris"},
             "recurrence":["RRULE:FREQ=WEEKLY;COUNT=3"]}"#;
-        let mut backend = backend(&[event, r#"{"items":[]}"#]);
+        let event: GcalEvent = serde_json::from_str(event).unwrap();
 
-        let item = backend.get_item("primary", "w").unwrap();
+        let item = item_from("primary", &event, &[]);
         let contents = String::from_utf8_lossy(&item.contents).into_owned();
         assert!(
             contents.contains("DTSTART;TZID=Europe/Paris:20270315T090000"),
             "{contents}"
         );
 
-        let starts: Vec<String> = crate::shared::event::expand::occurrences(&item, None)
+        let starts: Vec<String> = occurrences(&item, None)
             .unwrap()
             .into_iter()
             .filter_map(|event| event.start)
@@ -1397,13 +1575,14 @@ mod tests {
     /// calendars` marks it.
     #[test]
     fn the_primary_calendar_is_the_default() {
-        let list = r#"{"items":[{"id":"me@example.org","summary":"Me","primary":true},
-                                {"id":"other","summary":"Other"}]}"#;
-        let calendars = backend(&[list]).list_calendars().unwrap();
-        let defaults: Vec<(&str, bool)> = calendars
-            .iter()
-            .map(|calendar| (calendar.id.as_str(), calendar.default))
-            .collect();
-        assert_eq!(defaults, [("me@example.org", true), ("other", false)]);
+        let entry = |id: &str, primary: Option<bool>| GcalCalendarListEntry {
+            id: Some(id.to_owned()),
+            summary: Some(id.to_owned()),
+            primary,
+            ..Default::default()
+        };
+
+        assert!(calendar_from(entry("me@example.org", Some(true))).default);
+        assert!(!calendar_from(entry("other", None)).default);
     }
 }

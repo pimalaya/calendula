@@ -24,8 +24,11 @@
 
 use std::{ops::ControlFlow, path::PathBuf};
 
-use anyhow::{Result, anyhow, bail};
-use ical::component::IcalComponentKind;
+use anyhow::{Error, Result, anyhow, bail};
+use ical::{
+    component::{IcalComponentKind, IcalComponentName},
+    tree::cst::IcalCst,
+};
 use io_pimdir::{
     capability::{
         CALENDAR_CANCEL, CALENDAR_CANCEL_OCCURRENCE, CALENDAR_COMPONENT_VTODO,
@@ -57,6 +60,7 @@ use crate::{
     error::{self, ErrorCode, ItemError, calendar_duplicate, calendar_not_found, event_not_found},
     pimdir::{
         client::{PimdirClient, store_error},
+        index, queue,
         status::{
             PimdirCalendarStatus, PimdirParkedStatus, PimdirRefusedStatus, PimdirStatusOutput,
         },
@@ -76,12 +80,7 @@ use crate::{
 pub(crate) const CALENDAR_KIND: &str = "text/calendar";
 
 /// How many items to pull per keyset page when scanning a collection.
-#[cfg(not(test))]
 const SCAN_BATCH: usize = 500;
-
-/// A batch small enough for a test store to span several.
-#[cfg(test)]
-const SCAN_BATCH: usize = 7;
 
 /// The shared-API glue over a pimdir store.
 pub struct PimdirBackend {
@@ -90,6 +89,8 @@ pub struct PimdirBackend {
     pub(crate) account: Account,
     /// The name of the account, empty when built from no account.
     pub(crate) name: String,
+    /// How many items a scan pulls per keyset page, [`SCAN_BATCH`].
+    pub(crate) scan_batch: usize,
 }
 
 impl PimdirBackend {
@@ -99,6 +100,7 @@ impl PimdirBackend {
             client: PimdirClient::new(config)?,
             account: Account::default(),
             name: String::new(),
+            scan_batch: SCAN_BATCH,
         })
     }
 
@@ -548,7 +550,7 @@ impl PimdirBackend {
             })
             .map(|parked| PimdirParkedStatus {
                 row: parked.id,
-                handle: crate::pimdir::queue::handle(&identity, parked.id),
+                handle: queue::handle(&identity, parked.id),
                 collection: parked.collection,
                 kind: parked.action,
                 error: parked.error,
@@ -623,7 +625,7 @@ impl PimdirBackend {
             let batch = self.client.reader.list_summaries(
                 calendar_id,
                 cursor.as_ref().map(|(key, seq)| (key.as_str(), *seq)),
-                SCAN_BATCH,
+                self.scan_batch,
             )?;
             let count = batch.len();
 
@@ -637,7 +639,7 @@ impl PimdirBackend {
                 }
             }
 
-            if count < SCAN_BATCH {
+            if count < self.scan_batch {
                 return Ok(());
             }
         }
@@ -654,7 +656,7 @@ impl PimdirBackend {
             let batch = self.client.reader.list_items_page_asc(
                 calendar_id,
                 cursor.as_ref().map(|(key, seq)| (key.as_str(), *seq)),
-                SCAN_BATCH,
+                self.scan_batch,
             )?;
             let count = batch.len();
 
@@ -665,7 +667,7 @@ impl PimdirBackend {
             total += count;
             hydrated += batch.iter().filter(|item| item.object.is_some()).count();
 
-            if count < SCAN_BATCH {
+            if count < self.scan_batch {
                 return Ok((total, hydrated));
             }
         }
@@ -738,7 +740,7 @@ impl PimdirBackend {
         let read = match &stored.object {
             Some(hash) => match self.client.blobs.get(hash) {
                 Ok(contents) => Ok(contents),
-                Err(err) => Err(anyhow::Error::from(err).context(format!(
+                Err(err) => Err(Error::from(err).context(format!(
                     "Cannot read the body of item `{id}` in calendar `{calendar_id}`"
                 ))),
             },
@@ -767,7 +769,7 @@ impl PimdirBackend {
             && error.is_none()
             && let Some(PimdirSummary::Event(_)) = &stored.summary
         {
-            let event = crate::pimdir::index::event_hit(&item, Some(stored), String::new());
+            let event = index::event_hit(&item, Some(stored), String::new());
             item.stand_in = Some(Box::new(event));
         }
 
@@ -978,7 +980,7 @@ impl PimdirBackend {
                     false => "no source of this store declares it".to_owned(),
                     true => format!("source {} does not support it", refusal.source),
                 };
-                anyhow::Error::from(CodedError::new(
+                Error::from(CodedError::new(
                     ErrorCode::OccurrenceUnsupported,
                     format!(
                         "{OCCURRENCE_UNSUPPORTED}: {capability} needs {}, and {who}; omit \
@@ -1033,7 +1035,7 @@ impl PimdirBackend {
 
 /// The failure of a read of an item whose body is not local, coded
 /// `body-pending`: the cue to sync, as Himalaya reads such a message.
-fn body_pending(item_id: &str, calendar_id: &str) -> anyhow::Error {
+fn body_pending(item_id: &str, calendar_id: &str) -> Error {
     CodedError::new(
         ErrorCode::BodyPending,
         format!(
@@ -1073,9 +1075,9 @@ fn enqueue_with_body(
 
 /// What a write the store refuses to stage reads as, naming the way out
 /// where there is one.
-fn staging_error(err: PimdirError) -> anyhow::Error {
-    let staged = |code: ErrorCode, message: String| -> anyhow::Error {
-        anyhow::Error::new(CodedError::new(code, message)).context("Stage the pimdir action")
+fn staging_error(err: PimdirError) -> Error {
+    let staged = |code: ErrorCode, message: String| -> Error {
+        Error::new(CodedError::new(code, message)).context("Stage the pimdir action")
     };
     let unsupported = |message: String| staged(ErrorCode::Unsupported, message);
 
@@ -1400,7 +1402,7 @@ pub struct PimdirQueued {
 
 /// A refusal under `invitation-missing`: the event a reply or a cancel
 /// names invites nobody it could address.
-fn invitation_missing(message: String) -> anyhow::Error {
+fn invitation_missing(message: String) -> Error {
     CodedError::new(ErrorCode::InvitationMissing, message).into()
 }
 
@@ -1409,7 +1411,7 @@ fn invitation_missing(message: String) -> anyhow::Error {
 /// A body that does not parse answers yes: refusing an intent is the
 /// owner's call when the producer cannot read what it addresses.
 fn names(contents: &[u8], name: &str) -> bool {
-    let Ok(cst) = ical::tree::cst::IcalCst::parse(contents) else {
+    let Ok(cst) = IcalCst::parse(contents) else {
         return true;
     };
     let ical = cst.decode();
@@ -1419,7 +1421,7 @@ fn names(contents: &[u8], name: &str) -> bool {
         .filter(|component| {
             matches!(
                 component.name,
-                ical::component::IcalComponentName::Kind(IcalComponentKind::VEvent)
+                IcalComponentName::Kind(IcalComponentKind::VEvent)
             )
         })
         .any(|component| {
@@ -1441,27 +1443,97 @@ fn unsupported(verb: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::{
-        backend::Backend,
-        config::{AccountConfig, Config},
-        shared::client::CalendarClient,
+    use std::{
+        fmt::Display,
+        fs::{self, Permissions},
+        ops::Deref,
+        path::Path,
+        slice, thread,
+        time::{Duration, Instant},
     };
+
     use io_pimdir::{
+        capability::{self, CALENDAR_CANCEL_OCCURRENCE, CALENDAR_REPLY_OCCURRENCE},
+        change::PimdirWriteOp,
+        client::PimdirStore,
+        codec::PimdirActionHandle,
+        collection::{PimdirCheckpoint, PimdirCollectionId, PimdirScope},
         placement::{PimdirLevel, PimdirLinkId},
         summary::calendar::{PimdirEventSummary, PimdirJournalSummary, PimdirTaskSummary},
     };
+    use pimalaya_cli::{error, output::Bytes};
+    use rusqlite::Connection;
+    use serde::Serialize;
+    use serde_json::{Value, json};
+    use tempfile::{TempDir, tempdir};
 
-    use super::*;
+    use crate::{
+        backend::Backend,
+        config::{self, AccountConfig, Config},
+        pimdir::backend::*,
+        shared::client::CalendarClient,
+    };
+
+    /// A temporary directory holding a pimdir store this process owns for as
+    /// long as the directory lives.
+    ///
+    /// A store opened again after its last handle dropped takes its owner lock
+    /// anew, and a child another test spawns holds the dropped lock until it
+    /// executes, so that open finds the store owned. The handle held here keeps
+    /// the lock in this process: every later open shares it.
+    struct StoreDir {
+        _owner: PimdirStore,
+        dir: TempDir,
+    }
+
+    impl Deref for StoreDir {
+        type Target = TempDir;
+
+        fn deref(&self) -> &TempDir {
+            &self.dir
+        }
+    }
+
+    /// A fresh [`StoreDir`], its store created.
+    fn store_dir() -> StoreDir {
+        let dir = tempdir().unwrap();
+        let owner = PimdirStore::open(dir.path()).unwrap();
+
+        StoreDir { _owner: owner, dir }
+    }
+
+    /// Records the `caldav` source as syncing `collection` of the store at
+    /// `root`, under `account` when given, as a complete sync round does.
+    fn sync_from(root: &Path, account: Option<&str>, collection: &str) {
+        let mut store = PimdirStore::open(root).unwrap();
+        if let Some(account) = account {
+            store = store.for_account(account);
+        }
+        store
+            .for_source("caldav")
+            .unwrap()
+            .write(vec![
+                PimdirWriteOp::OpenRound {
+                    collection: PimdirCollectionId(collection.into()),
+                    scope: PimdirScope::unbounded(),
+                    band: false,
+                },
+                PimdirWriteOp::CloseRound {
+                    collection: PimdirCollectionId(collection.into()),
+                    coverage: PimdirScope::unbounded(),
+                    checkpoint: Some(PimdirCheckpoint(b"0".to_vec())),
+                },
+            ])
+            .unwrap();
+    }
 
     /// The calendar the server names the default carries the mark, read
     /// from the role the sync engine recorded (pimdir STORAGE §14).
     #[test]
     fn the_default_calendar_is_the_one_its_store_marks() {
-        let dir = crate::pimdir::client::store_dir();
+        let dir = store_dir();
         {
-            let store = io_pimdir::client::PimdirStore::open(dir.path())
-                .unwrap()
-                .for_account("work");
+            let store = PimdirStore::open(dir.path()).unwrap().for_account("work");
             for id in ["caldav/default", "caldav/team"] {
                 store.ensure_collection(id, CALENDAR_KIND).unwrap();
             }
@@ -1470,7 +1542,7 @@ mod tests {
                 .unwrap();
         }
 
-        let mut backend = PimdirBackend::new(crate::config::PimdirConfig {
+        let mut backend = PimdirBackend::new(config::PimdirConfig {
             root: dir.path().to_path_buf(),
             account: None,
         })
@@ -1494,15 +1566,15 @@ mod tests {
     /// under when `pimdir.account` is unset, and never several merged.
     #[test]
     fn an_unset_account_reads_the_only_one_and_refuses_several() {
-        let dir = crate::pimdir::client::store_dir();
+        let dir = store_dir();
         let open = || {
-            PimdirBackend::new(crate::config::PimdirConfig {
+            PimdirBackend::new(config::PimdirConfig {
                 root: dir.path().to_path_buf(),
                 account: None,
             })
         };
 
-        io_pimdir::client::PimdirStore::open(dir.path())
+        PimdirStore::open(dir.path())
             .unwrap()
             .for_account("work")
             .ensure_collection("caldav/work", CALENDAR_KIND)
@@ -1511,7 +1583,7 @@ mod tests {
         assert_eq!(backend.status().unwrap().account.as_deref(), Some("work"));
         drop(backend);
 
-        io_pimdir::client::PimdirStore::open(dir.path())
+        PimdirStore::open(dir.path())
             .unwrap()
             .for_account("home")
             .ensure_collection("caldav/home", CALENDAR_KIND)
@@ -1528,9 +1600,9 @@ mod tests {
     fn an_account_holding_no_calendar_is_not_counted() {
         use pimalaya_cli::error::code_of;
 
-        let dir = crate::pimdir::client::store_dir();
+        let dir = store_dir();
         let open = || {
-            PimdirBackend::new(crate::config::PimdirConfig {
+            PimdirBackend::new(config::PimdirConfig {
                 root: dir.path().to_path_buf(),
                 account: None,
             })
@@ -1539,7 +1611,7 @@ mod tests {
             ("work", "caldav/work", CALENDAR_KIND),
             ("cards", "carddav/book", "text/vcard"),
         ] {
-            io_pimdir::client::PimdirStore::open(dir.path())
+            PimdirStore::open(dir.path())
                 .unwrap()
                 .for_account(account)
                 .ensure_collection(collection, kind)
@@ -1549,7 +1621,7 @@ mod tests {
         assert_eq!(backend.status().unwrap().account.as_deref(), Some("work"));
         drop(backend);
 
-        io_pimdir::client::PimdirStore::open(dir.path())
+        PimdirStore::open(dir.path())
             .unwrap()
             .for_account("home")
             .ensure_collection("caldav/home", CALENDAR_KIND)
@@ -1571,9 +1643,9 @@ mod tests {
     /// store ambiguous, and no listing shows it.
     #[test]
     fn a_collection_of_no_kind_is_no_calendar() {
-        let dir = crate::pimdir::client::store_dir();
+        let dir = store_dir();
         let open = |account: Option<&str>| {
-            PimdirBackend::new(crate::config::PimdirConfig {
+            PimdirBackend::new(config::PimdirConfig {
                 root: dir.path().to_path_buf(),
                 account: account.map(Into::into),
             })
@@ -1582,7 +1654,7 @@ mod tests {
             ("work", "caldav/work", CALENDAR_KIND),
             ("old", "legacy", ""),
         ] {
-            io_pimdir::client::PimdirStore::open(dir.path())
+            PimdirStore::open(dir.path())
                 .unwrap()
                 .for_account(account)
                 .ensure_collection(collection, kind)
@@ -1601,10 +1673,10 @@ mod tests {
     /// a first sync not having run.
     #[test]
     fn a_configured_account_reads_an_empty_store() {
-        let dir = crate::pimdir::client::store_dir();
-        io_pimdir::client::PimdirStore::open(dir.path()).unwrap();
+        let dir = store_dir();
+        PimdirStore::open(dir.path()).unwrap();
 
-        let mut backend = PimdirBackend::new(crate::config::PimdirConfig {
+        let mut backend = PimdirBackend::new(config::PimdirConfig {
             root: dir.path().to_path_buf(),
             account: Some("work".into()),
         })
@@ -1618,24 +1690,21 @@ mod tests {
     /// refused, naming those it holds, rather than read as empty.
     #[test]
     fn a_configured_account_the_store_lacks_is_refused() {
-        let dir = crate::pimdir::client::store_dir();
-        io_pimdir::client::PimdirStore::open(dir.path())
+        let dir = store_dir();
+        PimdirStore::open(dir.path())
             .unwrap()
             .for_account("work")
             .ensure_collection("caldav/work", CALENDAR_KIND)
             .unwrap();
 
-        let err = PimdirBackend::new(crate::config::PimdirConfig {
+        let err = PimdirBackend::new(config::PimdirConfig {
             root: dir.path().to_path_buf(),
             account: Some("wrok".into()),
         })
         .err()
         .unwrap();
 
-        assert_eq!(
-            pimalaya_cli::error::code_of(&err),
-            Some(ErrorCode::StoreAccountUnknown)
-        );
+        assert_eq!(error::code_of(&err), Some(ErrorCode::StoreAccountUnknown));
         let err = err.to_string();
         assert!(err.contains("no account `wrok` (work)"), "{err}");
     }
@@ -1644,17 +1713,17 @@ mod tests {
     /// queue row, for the account read alone.
     #[test]
     fn status_shows_the_parked_actions_of_the_account_read() {
-        let dir = crate::pimdir::client::store_dir();
+        let dir = store_dir();
         for (account, collection) in [("work", "caldav/work"), ("home", "caldav/home")] {
-            io_pimdir::client::PimdirStore::open(dir.path())
+            PimdirStore::open(dir.path())
                 .unwrap()
                 .for_account(account)
                 .ensure_collection(collection, CALENDAR_KIND)
                 .unwrap();
-            crate::pimdir::client::sync_from(dir.path(), Some(account), collection);
+            sync_from(dir.path(), Some(account), collection);
         }
         let open = |account: &str| {
-            PimdirBackend::new(crate::config::PimdirConfig {
+            PimdirBackend::new(config::PimdirConfig {
                 root: dir.path().to_path_buf(),
                 account: Some(account.into()),
             })
@@ -1678,7 +1747,7 @@ mod tests {
             };
             producer.enqueue(collection, &add, Some(&object)).unwrap();
         }
-        let mut owner = io_pimdir::client::PimdirStore::open(dir.path())
+        let mut owner = PimdirStore::open(dir.path())
             .unwrap()
             .for_source("caldav")
             .unwrap();
@@ -1705,7 +1774,7 @@ mod tests {
                 .eq(["ROW", "KIND", "CALENDAR", "ERROR"])
         };
         assert!(text.lines().any(head), "{text}");
-        let handle: io_pimdir::codec::PimdirActionHandle = parked.handle.parse().unwrap();
+        let handle: PimdirActionHandle = parked.handle.parse().unwrap();
         assert_eq!(handle.id, parked.row);
         assert!(handle.store.is_some(), "{handle:?}");
         assert_eq!(json["parked"][0]["handle"], parked.handle, "{json}");
@@ -1865,12 +1934,12 @@ mod tests {
     /// A store holding one calendar, `cal`, synced by `caldav` and
     /// carrying `bodies` as items a sync applied, and the backend over it
     /// with their public ids.
-    fn store(bodies: &[&str]) -> (crate::pimdir::client::StoreDir, PimdirBackend, Vec<String>) {
-        let dir = crate::pimdir::client::store_dir();
-        let store = io_pimdir::client::PimdirStore::open(dir.path()).unwrap();
+    fn store(bodies: &[&str]) -> (StoreDir, PimdirBackend, Vec<String>) {
+        let dir = store_dir();
+        let store = PimdirStore::open(dir.path()).unwrap();
         store.ensure_collection("cal", CALENDAR_KIND).unwrap();
         drop(store);
-        crate::pimdir::client::sync_from(dir.path(), None, "cal");
+        sync_from(dir.path(), None, "cal");
 
         let config = || PimdirConfig {
             root: dir.path().to_path_buf(),
@@ -1884,7 +1953,7 @@ mod tests {
                 .unwrap();
         }
 
-        let mut owner = io_pimdir::client::PimdirStore::open(dir.path())
+        let mut owner = PimdirStore::open(dir.path())
             .unwrap()
             .for_source("caldav")
             .unwrap();
@@ -1892,6 +1961,7 @@ mod tests {
         drop(owner);
 
         let mut backend = PimdirBackend::new(config()).unwrap();
+        backend.scan_batch = 7;
         let ids = backend
             .list_items("cal", CalendarItemQuery::default())
             .unwrap()
@@ -1904,7 +1974,7 @@ mod tests {
     }
 
     /// The pending queue rows of `cal` as `(kind, payload)`.
-    fn queued(backend: &PimdirBackend) -> Vec<(String, serde_json::Value)> {
+    fn queued(backend: &PimdirBackend) -> Vec<(String, Value)> {
         let producer = backend.client.producer().unwrap();
         producer
             .pending_actions("cal")
@@ -1939,7 +2009,7 @@ mod tests {
         assert_eq!(rows[0].0, "calendar-reply");
         assert_eq!(
             rows[0].1,
-            serde_json::json!({
+            json!({
                 "v": 1,
                 "source": "caldav",
                 "seq": queued_row.seq,
@@ -1962,7 +2032,7 @@ mod tests {
         let rows = queued(&backend);
         assert_eq!(
             rows[0].1,
-            serde_json::json!({
+            json!({
                 "v": 1,
                 "seq": ids[0].parse::<i64>().unwrap(),
                 "partstat": "DECLINED",
@@ -2007,7 +2077,7 @@ mod tests {
         assert_eq!(rows[0].0, "calendar-cancel");
         assert_eq!(
             rows[0].1,
-            serde_json::json!({
+            json!({
                 "v": 1,
                 "source": "caldav",
                 "seq": ids[0].parse::<i64>().unwrap(),
@@ -2085,7 +2155,7 @@ mod tests {
         };
 
         let (dir, mut backend, ids) = store(&[INVITATION]);
-        let mut owner = io_pimdir::client::PimdirStore::open(dir.path())
+        let mut owner = PimdirStore::open(dir.path())
             .unwrap()
             .for_source("google")
             .unwrap();
@@ -2267,16 +2337,16 @@ mod tests {
     fn a_declared_store_names_its_single_performer() {
         let (dir, mut backend, ids) = store(&[INVITATION]);
 
-        let mut owner = io_pimdir::client::PimdirStore::open(dir.path())
+        let mut owner = PimdirStore::open(dir.path())
             .unwrap()
             .for_source("caldav")
             .unwrap();
-        let declaration: Vec<_> = io_pimdir::capability::CALENDAR
+        let declaration: Vec<_> = capability::CALENDAR
             .iter()
-            .map(|name| io_pimdir::capability::PimdirCapability {
+            .map(|name| capability::PimdirCapability {
                 collection: None,
                 name: name.to_string(),
-                support: io_pimdir::capability::PimdirSupport::Full,
+                support: capability::PimdirSupport::Full,
                 detail: None,
             })
             .collect();
@@ -2295,18 +2365,18 @@ mod tests {
     fn a_declared_store_refuses_a_source_lacking_the_capability() {
         let (dir, mut backend, ids) = store(&[INVITATION]);
 
-        let mut owner = io_pimdir::client::PimdirStore::open(dir.path())
+        let mut owner = PimdirStore::open(dir.path())
             .unwrap()
             .for_source("caldav")
             .unwrap();
-        let declaration: Vec<_> = io_pimdir::capability::CALENDAR
+        let declaration: Vec<_> = capability::CALENDAR
             .iter()
-            .map(|name| io_pimdir::capability::PimdirCapability {
+            .map(|name| capability::PimdirCapability {
                 collection: None,
                 name: name.to_string(),
                 support: match *name == CALENDAR_CANCEL {
-                    true => io_pimdir::capability::PimdirSupport::None,
-                    false => io_pimdir::capability::PimdirSupport::Full,
+                    true => capability::PimdirSupport::None,
+                    false => capability::PimdirSupport::Full,
                 },
                 detail: None,
             })
@@ -2328,19 +2398,19 @@ mod tests {
         END:VEVENT\r\nEND:VCALENDAR\r\n";
 
     /// Declares every calendar capability for `caldav`, but `lacking`.
-    fn declare(dir: &tempfile::TempDir, lacking: &[&str]) {
-        let mut owner = io_pimdir::client::PimdirStore::open(dir.path())
+    fn declare(dir: &TempDir, lacking: &[&str]) {
+        let mut owner = PimdirStore::open(dir.path())
             .unwrap()
             .for_source("caldav")
             .unwrap();
-        let declaration: Vec<_> = io_pimdir::capability::CALENDAR
+        let declaration: Vec<_> = capability::CALENDAR
             .iter()
-            .map(|name| io_pimdir::capability::PimdirCapability {
+            .map(|name| capability::PimdirCapability {
                 collection: None,
                 name: name.to_string(),
                 support: match lacking.contains(name) {
-                    true => io_pimdir::capability::PimdirSupport::None,
-                    false => io_pimdir::capability::PimdirSupport::Full,
+                    true => capability::PimdirSupport::None,
+                    false => capability::PimdirSupport::Full,
                 },
                 detail: None,
             })
@@ -2370,7 +2440,7 @@ mod tests {
         let rows = queued(&backend);
         assert_eq!(
             rows[0].1,
-            serde_json::json!({
+            json!({
                 "v": 1,
                 "seq": reply.seq,
                 "source": "caldav",
@@ -2408,10 +2478,7 @@ mod tests {
         let (dir, mut backend, ids) = store(&[WEEKLY]);
         declare(
             &dir,
-            &[
-                io_pimdir::capability::CALENDAR_REPLY_OCCURRENCE,
-                io_pimdir::capability::CALENDAR_CANCEL_OCCURRENCE,
-            ],
+            &[CALENDAR_REPLY_OCCURRENCE, CALENDAR_CANCEL_OCCURRENCE],
         );
 
         let err = backend
@@ -2517,19 +2584,19 @@ mod tests {
 
     /// Declares every calendar capability for `caldav`, and
     /// `calendar.online-meeting` at `support`.
-    fn declare_meeting(dir: &tempfile::TempDir, support: io_pimdir::capability::PimdirSupport) {
-        let mut owner = io_pimdir::client::PimdirStore::open(dir.path())
+    fn declare_meeting(dir: &TempDir, support: capability::PimdirSupport) {
+        let mut owner = PimdirStore::open(dir.path())
             .unwrap()
             .for_source("caldav")
             .unwrap();
-        let declaration: Vec<_> = io_pimdir::capability::CALENDAR
+        let declaration: Vec<_> = capability::CALENDAR
             .iter()
-            .map(|name| io_pimdir::capability::PimdirCapability {
+            .map(|name| capability::PimdirCapability {
                 collection: None,
                 name: name.to_string(),
                 support: match *name == CALENDAR_ONLINE_MEETING {
                     true => support,
-                    false => io_pimdir::capability::PimdirSupport::Full,
+                    false => capability::PimdirSupport::Full,
                 },
                 detail: None,
             })
@@ -2552,7 +2619,7 @@ mod tests {
         let (_dir, mut backend, ids) = store(&[ALONE]);
 
         let err = backend.create_item("cal", MEETING.into()).unwrap_err();
-        let code = pimalaya_cli::error::code_of(&err);
+        let code = error::code_of(&err);
         assert_eq!(code, Some(ErrorCode::Unsupported), "{err:#}");
 
         let err = format!("{err:#}");
@@ -2570,7 +2637,7 @@ mod tests {
     #[test]
     fn an_online_meeting_a_source_does_not_support_names_it() {
         let (dir, mut backend, _) = store(&[ALONE]);
-        declare_meeting(&dir, io_pimdir::capability::PimdirSupport::None);
+        declare_meeting(&dir, capability::PimdirSupport::None);
 
         let err = backend.create_item("cal", MEETING.into()).unwrap_err();
         let err = format!("{err:#}");
@@ -2610,7 +2677,7 @@ mod tests {
             .update_item("cal", &ids[0], asked.clone().into(), None)
             .unwrap();
 
-        let mut owner = io_pimdir::client::PimdirStore::open(dir.path())
+        let mut owner = PimdirStore::open(dir.path())
             .unwrap()
             .for_source("caldav")
             .unwrap();
@@ -2644,7 +2711,7 @@ mod tests {
         // NOTE: a checkpoint makes `gcal` sync the calendar without
         // binding the item, which `caldav` alone binds and declares
         // nothing for.
-        let mut owner = io_pimdir::client::PimdirStore::open(dir.path())
+        let mut owner = PimdirStore::open(dir.path())
             .unwrap()
             .for_source("gcal")
             .unwrap();
@@ -2695,7 +2762,7 @@ mod tests {
         };
         let (dir, mut backend, ids) = store(&[ALONE]);
 
-        let mut owner = io_pimdir::client::PimdirStore::open(dir.path())
+        let mut owner = PimdirStore::open(dir.path())
             .unwrap()
             .for_source("caldav")
             .unwrap();
@@ -2774,7 +2841,7 @@ mod tests {
 
         for (rows, accepted) in cases {
             let (dir, mut backend, _) = store(&[ALONE]);
-            let mut owner = io_pimdir::client::PimdirStore::open(dir.path())
+            let mut owner = PimdirStore::open(dir.path())
                 .unwrap()
                 .for_source("caldav")
                 .unwrap();
@@ -2808,7 +2875,7 @@ mod tests {
         use io_pimdir::capability::{CALENDAR, PimdirCapability, PimdirSupport};
 
         let (dir, backend, _) = store(&[ALONE]);
-        let mut owner = io_pimdir::client::PimdirStore::open(dir.path())
+        let mut owner = PimdirStore::open(dir.path())
             .unwrap()
             .for_source("caldav")
             .unwrap();
@@ -3032,7 +3099,7 @@ mod tests {
     /// of the body landed and how many actions the drain applied and
     /// parked.
     fn land_and_drain(
-        dir: &tempfile::TempDir,
+        dir: &TempDir,
         backend: &PimdirBackend,
         theirs: &str,
         conflicted: bool,
@@ -3045,7 +3112,7 @@ mod tests {
             placement::{PimdirBase, PimdirStatus},
         };
 
-        let mut owner = io_pimdir::client::PimdirStore::open(dir.path())
+        let mut owner = PimdirStore::open(dir.path())
             .unwrap()
             .for_source("caldav")
             .unwrap();
@@ -3111,7 +3178,7 @@ mod tests {
 
         use pimalaya_cli::error::code_of;
 
-        let open = |dir: &tempfile::TempDir| {
+        let open = |dir: &TempDir| {
             PimdirBackend::new(PimdirConfig {
                 root: dir.path().to_path_buf(),
                 account: None,
@@ -3122,7 +3189,7 @@ mod tests {
 
         let created = || {
             let dir = tempfile::tempdir().unwrap();
-            io_pimdir::client::PimdirStore::open(dir.path()).unwrap();
+            PimdirStore::open(dir.path()).unwrap();
             dir
         };
         let uncreated = open(&tempfile::tempdir().unwrap());
@@ -3144,7 +3211,7 @@ mod tests {
 
         let altered = |sql: &str| {
             let dir = created();
-            let db = rusqlite::Connection::open(dir.path().join("pimdir.db")).unwrap();
+            let db = Connection::open(dir.path().join("pimdir.db")).unwrap();
             db.execute_batch("PRAGMA ignore_check_constraints = ON;")
                 .unwrap();
             db.execute_batch(sql).unwrap();
@@ -3193,7 +3260,7 @@ mod tests {
 
         let (dir, mut backend, ids) = store(&[INVITATION]);
         for blob in blob_files(dir.path()) {
-            std::fs::remove_file(blob).unwrap();
+            fs::remove_file(blob).unwrap();
         }
 
         let replied = backend
@@ -3219,7 +3286,7 @@ mod tests {
         let (dir, mut backend, ids) = store(&[ALONE]);
         let former = backend.item("cal", &ids[0]).unwrap().object.unwrap().0;
         for blob in blob_files(dir.path()) {
-            std::fs::remove_file(blob).unwrap();
+            fs::remove_file(blob).unwrap();
         }
 
         let stale = backend
@@ -3261,7 +3328,7 @@ mod tests {
         poison(&backend, &[&ids[0]]);
         let stored = backend.item("cal", &ids[1]).unwrap();
         let blob = backend.client.blobs.path(stored.object.as_ref().unwrap());
-        std::fs::remove_file(blob.unwrap()).unwrap();
+        fs::remove_file(blob.unwrap()).unwrap();
 
         let events = CalendarItemQuery {
             kind: Some(IcalComponentKind::VEvent),
@@ -3335,12 +3402,12 @@ mod tests {
 
     /// Every file of the store's blob tree, a write's temporary one
     /// included.
-    fn blob_files(dir: &std::path::Path) -> Vec<PathBuf> {
+    fn blob_files(dir: &Path) -> Vec<PathBuf> {
         let mut files = Vec::new();
         let mut dirs = vec![dir.join("objects")];
 
         while let Some(dir) = dirs.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
+            let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
 
@@ -3363,8 +3430,8 @@ mod tests {
     fn a_write_no_source_would_push_is_refused() {
         use pimalaya_cli::error::code_of;
 
-        let dir = crate::pimdir::client::store_dir();
-        let store = io_pimdir::client::PimdirStore::open(dir.path()).unwrap();
+        let dir = store_dir();
+        let store = PimdirStore::open(dir.path()).unwrap();
         store.ensure_collection("cal", CALENDAR_KIND).unwrap();
         drop(store);
         let mut backend = PimdirBackend::new(PimdirConfig {
@@ -3405,16 +3472,16 @@ mod tests {
         struct Capture(String);
 
         impl Printer for Capture {
-            fn out<T: std::fmt::Display + serde::Serialize>(&mut self, data: T) -> Result<()> {
+            fn out<T: Display + Serialize>(&mut self, data: T) -> Result<()> {
                 self.0.push_str(&data.to_string());
                 Ok(())
             }
 
-            fn event<T: std::fmt::Display + serde::Serialize>(&mut self, _event: T) -> Result<()> {
+            fn event<T: Display + Serialize>(&mut self, _event: T) -> Result<()> {
                 Ok(())
             }
 
-            fn out_bytes(&mut self, _bytes: pimalaya_cli::output::Bytes) -> Result<()> {
+            fn out_bytes(&mut self, _bytes: Bytes) -> Result<()> {
                 Ok(())
             }
 
@@ -3478,10 +3545,10 @@ mod tests {
         let created = ALONE.replace("alone@example.org", "new@example.org");
         let edited = ALONE.replace("SUMMARY:Focus", "SUMMARY:Deep focus");
 
-        std::thread::scope(|scope| {
+        thread::scope(|scope| {
             // NOTE: what `collect_garbage` takes, held here across the
             // window, and released by unwinding if the assertion fails.
-            let collector = std::fs::OpenOptions::new()
+            let collector = fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
@@ -3497,9 +3564,9 @@ mod tests {
                     .unwrap();
             });
 
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
-            while std::time::Instant::now() < deadline && blob_files(dir.path()) == before {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+            let deadline = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < deadline && blob_files(dir.path()) == before {
+                thread::sleep(Duration::from_millis(10));
             }
             assert_eq!(
                 blob_files(dir.path()),
@@ -3511,7 +3578,7 @@ mod tests {
             writer.join().unwrap();
         });
 
-        let mut owner = io_pimdir::client::PimdirStore::open(dir.path())
+        let mut owner = PimdirStore::open(dir.path())
             .unwrap()
             .for_source("caldav")
             .unwrap();
@@ -3669,7 +3736,8 @@ mod tests {
             items.push(item);
         }
 
-        Ok(crate::shared::client::window(items, query.skip, query.take))
+        let items = items.into_iter().skip(query.skip);
+        Ok(items.take(query.take.unwrap_or(usize::MAX)).collect())
     }
 
     /// What `event search` prints for `uid` out of `items`.
@@ -3782,7 +3850,7 @@ mod tests {
         let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
         let (_dir, mut backend, ids) = store(&bodies);
         assert_eq!(ids.len(), bodies.len());
-        assert!(ids.len() > 4 * SCAN_BATCH);
+        assert!(ids.len() > 4 * backend.scan_batch);
 
         assert_streams_as_it_listed(&mut backend);
 
@@ -3836,7 +3904,7 @@ mod tests {
                 .items;
             let item = items
                 .into_iter()
-                .find(|item| found(std::slice::from_ref(item), uid).len() == 1);
+                .find(|item| found(slice::from_ref(item), uid).len() == 1);
             item.unwrap().id
         };
         let ids = [
@@ -3903,7 +3971,7 @@ mod tests {
                 .blobs
                 .path(stored.object.as_ref().unwrap())
                 .unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            fs::set_permissions(&path, Permissions::from_mode(0o000)).unwrap();
         }
     }
 

@@ -2,8 +2,7 @@
 //!
 //! [`NetModule`], the net module of the [`remote`](crate::app::remote)
 //! catalogue: io-net-std's blocking net module, which decides each
-//! connection's proxy and TLS from the backend's [`NetView`], or in the
-//! tests a script answering canned responses.
+//! connection's proxy and TLS from the backend's [`NetView`].
 
 use std::{future::Future, sync::Arc};
 
@@ -18,17 +17,9 @@ use io_free::{
 use io_net::{Net, NetIo, NetOpenIo, NetSlot, NetYield, datagram::DatagramIo, tls::NetTlsAccept};
 use io_net_std::{NetHostStd, view::NetView};
 
-#[cfg(test)]
-use crate::http_script::Script;
-
-/// What answers the network requests of a backend.
-pub enum NetModule {
-    /// io-net-std's blocking net module, over real sockets.
-    Std(NetHostStd),
-    /// A script answering canned responses, for the tests.
-    #[cfg(test)]
-    Script(Script),
-}
+/// What answers the network requests of a backend: io-net-std's blocking
+/// net module, over real sockets.
+pub struct NetModule(NetHostStd);
 
 /// Built from the backend's view.
 impl app::Module<'_> for NetModule {
@@ -36,23 +27,19 @@ impl app::Module<'_> for NetModule {
     type View = Arc<NetView>;
 
     fn new(view: Arc<NetView>) -> Self {
-        Self::Std(NetHostStd::new(view))
+        Self(NetHostStd::new(view))
     }
 }
 
-/// Serves io-net's network group through the host or the script, the
-/// host answering each `NetConnect` through its front, the decision
-/// coroutine choosing the proxy.
+/// Serves io-net's network group through the host, which answers each
+/// `NetConnect` through its front, the decision coroutine choosing the
+/// proxy.
 impl<V> Serve<Net, V> for NetModule
 where
     V: NetIo + NetOpenIo + DatagramIo + Yields<NetTlsAccept> + Yields<EnvGet>,
 {
     fn serve<B: HostBuffers>(&mut self, ask: NetYield, answer: Answer<'_, V, B>) {
-        match self {
-            Self::Std(host) => Serve::<Net, V>::serve(host, ask, answer),
-            #[cfg(test)]
-            Self::Script(script) => script.answer(ask, answer),
-        }
+        Serve::<Net, V>::serve(&mut self.0, ask, answer)
     }
 
     fn front(
@@ -60,11 +47,7 @@ where
         io: Io<V>,
         ask: NetYield,
     ) -> Result<impl Future<Output = <V as Vocab>::Output<'static>> + use<V>, NetYield> {
-        match self {
-            Self::Std(host) => Serve::<Net, V>::front(host, io, ask),
-            #[cfg(test)]
-            Self::Script(_) => Err(ask),
-        }
+        Serve::<Net, V>::front(&self.0, io, ask)
     }
 }
 

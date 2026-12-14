@@ -12,7 +12,7 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::Result;
-use io_free::{buffer::ReadBuffers, run::Run};
+use io_free::{app, buffer::ReadBuffers, run::Run};
 use io_http::rfc9112::read_headers::HTTP_DEFAULT_MAX_HEADERS_LEN;
 use io_net::connect::NetProfile;
 use io_net_std::{
@@ -24,7 +24,7 @@ use pimalaya_config::{
     secret::SecretResolver,
 };
 
-use crate::app::local;
+use crate::app::{local, net};
 
 /// How long a connect, a TLS handshake, a read or a write waits for the
 /// server: one minute, each socket operation its own budget.
@@ -39,8 +39,8 @@ const READ_BUFFER_SIZE: usize = 16 * 1024;
 /// body moves out as it is read and never needs it.
 const READ_BUFFER_LIMIT: usize = 16 * HTTP_DEFAULT_MAX_HEADERS_LEN;
 
-io_free::app! {
-    net: crate::app::net;
+app! {
+    net: net;
     env: io_env_std;
 }
 
@@ -54,18 +54,24 @@ impl AsRef<Arc<NetView>> for RemoteConfig {
     }
 }
 
+/// The view of a backend connecting with `profile`, as its default
+/// profile, each socket operation waiting [`NET_TIMEOUT`] at most.
+pub fn remote_view(profile: NetProfileView) -> NetView {
+    NetView {
+        profiles: BTreeMap::from([(NetProfile::default(), profile)]),
+        connect_timeout: Some(NET_TIMEOUT),
+        read_timeout: Some(NET_TIMEOUT),
+        write_timeout: Some(NET_TIMEOUT),
+        tls_accept: None,
+    }
+}
+
 impl App<'static> {
     /// The catalogue of a backend connecting with `profile`, each socket
-    /// operation waiting [`NET_TIMEOUT`] at most. Nothing is opened yet.
+    /// operation waiting [`NET_TIMEOUT`] at most ([`remote_view`]).
+    /// Nothing is opened yet.
     pub fn remote(profile: NetProfileView) -> Self {
-        let view = NetView {
-            profiles: BTreeMap::from([(NetProfile::default(), profile)]),
-            connect_timeout: Some(NET_TIMEOUT),
-            read_timeout: Some(NET_TIMEOUT),
-            write_timeout: Some(NET_TIMEOUT),
-            tls_accept: None,
-        };
-
+        let view = remote_view(profile);
         let mut app = Self::new(&RemoteConfig(Arc::new(view)));
         app.buffers = ReadBuffers::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT);
         app
@@ -97,24 +103,6 @@ impl App<'static> {
         let profile = profile_view(tls, proxy, secrets)?;
         Ok(Self::remote(profile))
     }
-
-    /// A catalogue whose network is `script`.
-    #[cfg(test)]
-    pub fn scripted(script: crate::http_script::Script) -> Self {
-        let mut app = Self::remote(NetProfileView::default());
-        app.modules.net = crate::app::net::NetModule::Script(script);
-        app
-    }
-
-    /// The requests the script of a scripted catalogue received, each as
-    /// written; none for one over the network.
-    #[cfg(all(test, any(feature = "gcal", feature = "msgraph")))]
-    pub fn sent(&self) -> crate::http_script::Requests {
-        match &self.modules.net {
-            crate::app::net::NetModule::Script(script) => script.requests(),
-            crate::app::net::NetModule::Std(_) => Default::default(),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -125,7 +113,26 @@ mod tests {
         secret::{Secret, SecretResolver},
     };
 
-    use crate::app::remote::App;
+    use io_net::connect::NetProfile;
+    use io_net_std::view::NetProfileView;
+
+    use crate::app::remote::{App, NET_TIMEOUT, remote_view};
+
+    /// A backend's profile is the view's default one, and a server gone
+    /// silent fails a connect, a TLS handshake, a read or a write at the
+    /// one-minute deadline rather than never.
+    #[test]
+    fn a_silent_server_fails_at_the_network_deadline() {
+        let view = remote_view(NetProfileView::default());
+
+        assert_eq!(NET_TIMEOUT.as_secs(), 60);
+        assert_eq!(view.connect_timeout, Some(NET_TIMEOUT));
+        assert_eq!(view.read_timeout, Some(NET_TIMEOUT));
+        assert_eq!(view.write_timeout, Some(NET_TIMEOUT));
+        assert!(view.tls_accept.is_none());
+        assert_eq!(view.profiles.len(), 1);
+        assert!(view.profiles.contains_key(&NetProfile::default()));
+    }
 
     /// A proxy table whose password is a command failing if it runs.
     fn proxy(url: &str, username: Option<&str>) -> ProxyConfig {

@@ -29,16 +29,6 @@
 
 use std::path::PathBuf;
 
-#[cfg(not(any(
-    feature = "vdir",
-    feature = "caldav",
-    feature = "jmap",
-    feature = "pimdir",
-    feature = "gcal",
-    feature = "msgraph"
-)))]
-use std::convert::Infallible;
-
 use anyhow::{Error, Result, bail};
 use log::debug;
 use pimalaya_cli::error::CodedError;
@@ -59,6 +49,41 @@ use crate::{
         item::{CalendarItem, CalendarItemList, CalendarItemPage, CalendarItemQuery},
     },
 };
+
+#[cfg(not(any(
+    feature = "vdir",
+    feature = "caldav",
+    feature = "jmap",
+    feature = "pimdir",
+    feature = "gcal",
+    feature = "msgraph"
+)))]
+use std::convert::Infallible;
+
+#[cfg(feature = "vdir")]
+use crate::{config::VdirConfig, vdir::backend};
+
+#[cfg(feature = "caldav")]
+use crate::{
+    caldav::{self, client},
+    config::CaldavConfig,
+};
+
+#[cfg(feature = "jmap")]
+use crate::{config::JmapConfig, jmap};
+
+#[cfg(feature = "pimdir")]
+use crate::{
+    config::PimdirConfig,
+    pimdir,
+    shared::event::search::{EventSearch, EventSearchPage},
+};
+
+#[cfg(feature = "gcal")]
+use crate::{config::GcalConfig, gcal};
+
+#[cfg(feature = "msgraph")]
+use crate::{config::MsgraphConfig, msgraph};
 
 /// The active backend bundled with the merged runtime [`Account`].
 ///
@@ -118,17 +143,17 @@ pub fn resolve_backend(
 /// The configuration of the backend a [`CalendarClient`] speaks to.
 enum BackendConfig {
     #[cfg(feature = "vdir")]
-    Vdir(crate::config::VdirConfig),
+    Vdir(VdirConfig),
     #[cfg(feature = "caldav")]
-    Caldav(Box<crate::config::CaldavConfig>),
+    Caldav(Box<CaldavConfig>),
     #[cfg(feature = "jmap")]
-    Jmap(Box<crate::config::JmapConfig>),
+    Jmap(Box<JmapConfig>),
     #[cfg(feature = "pimdir")]
-    Pimdir(crate::config::PimdirConfig),
+    Pimdir(PimdirConfig),
     #[cfg(feature = "gcal")]
-    Gcal(Box<crate::config::GcalConfig>),
+    Gcal(Box<GcalConfig>),
     #[cfg(feature = "msgraph")]
-    Msgraph(Box<crate::config::MsgraphConfig>),
+    Msgraph(Box<MsgraphConfig>),
     /// Stands in when no backend is compiled in: never built, so every
     /// match over the backends stays exhaustive.
     #[cfg(not(any(
@@ -146,17 +171,17 @@ enum BackendConfig {
 /// Exactly one of the compiled-in per-backend glue clients.
 enum BackendClient {
     #[cfg(feature = "vdir")]
-    Vdir(crate::vdir::backend::VdirBackend),
+    Vdir(backend::VdirBackend),
     #[cfg(feature = "caldav")]
-    Caldav(Box<crate::caldav::backend::CaldavBackend>),
+    Caldav(Box<caldav::backend::CaldavBackend>),
     #[cfg(feature = "jmap")]
-    Jmap(Box<crate::jmap::backend::JmapBackend>),
+    Jmap(Box<jmap::backend::JmapBackend>),
     #[cfg(feature = "pimdir")]
-    Pimdir(Box<crate::pimdir::backend::PimdirBackend>),
+    Pimdir(Box<pimdir::backend::PimdirBackend>),
     #[cfg(feature = "gcal")]
-    Gcal(Box<crate::gcal::backend::GcalBackend>),
+    Gcal(Box<gcal::backend::GcalBackend>),
     #[cfg(feature = "msgraph")]
-    Msgraph(Box<crate::msgraph::backend::MsgraphBackend>),
+    Msgraph(Box<msgraph::backend::MsgraphBackend>),
     /// Stands in when no backend is compiled in: never built, so every
     /// match over the backends stays exhaustive.
     #[cfg(not(any(
@@ -256,9 +281,7 @@ impl CalendarClient {
     pub fn explain(&self, err: Error) -> Error {
         match &self.config {
             #[cfg(feature = "caldav")]
-            BackendConfig::Caldav(config) => {
-                crate::caldav::client::unauthenticated(err, &config.auth)
-            }
+            BackendConfig::Caldav(config) => client::unauthenticated(err, &config.auth),
             #[allow(unreachable_patterns)]
             _ => err,
         }
@@ -356,8 +379,8 @@ impl CalendarClient {
         match &self.config {
             #[cfg(feature = "caldav")]
             BackendConfig::Caldav(_) => {
-                crate::caldav::client::check_calendar_id(calendar_id)?;
-                item_id.map_or(Ok(()), crate::caldav::client::check_item_id)
+                client::check_calendar_id(calendar_id)?;
+                item_id.map_or(Ok(()), client::check_item_id)
             }
             #[allow(unreachable_patterns)]
             _ => Ok(()),
@@ -371,9 +394,7 @@ impl CalendarClient {
     fn check_new_id(&self, id: Option<&str>) -> Result<()> {
         match (&self.config, id) {
             #[cfg(feature = "caldav")]
-            (BackendConfig::Caldav(_), Some(id)) => {
-                crate::caldav::client::check_new_calendar_id(id)
-            }
+            (BackendConfig::Caldav(_), Some(id)) => client::check_new_calendar_id(id),
             #[allow(unreachable_patterns)]
             _ => Ok(()),
         }
@@ -466,10 +487,7 @@ impl CalendarClient {
     /// Searches the events `search` asks for in a pimdir store's index,
     /// the one backend answering the query language.
     #[cfg(feature = "pimdir")]
-    pub fn search_events(
-        &mut self,
-        search: &crate::shared::event::search::EventSearch,
-    ) -> Result<crate::shared::event::search::EventSearchPage> {
+    pub fn search_events(&mut self, search: &EventSearch) -> Result<EventSearchPage> {
         use crate::shared::event::search::pimdir_page;
 
         self.require(&[Capability::EventSearch])?;
@@ -941,8 +959,7 @@ impl BackendConfig {
     feature = "vdir",
     feature = "caldav",
     feature = "gcal",
-    feature = "msgraph",
-    all(test, feature = "pimdir")
+    feature = "msgraph"
 ))]
 pub fn window<T>(items: Vec<T>, skip: usize, take: Option<usize>) -> Vec<T> {
     let items = items.into_iter().skip(skip);
@@ -1030,27 +1047,5 @@ mod caldav_tests {
         assert!(client.list_calendars().is_err());
         assert!(client.list_calendars().is_err());
         assert_eq!(fs::read_to_string(&runs).unwrap(), "run\n");
-    }
-}
-
-#[cfg(all(test, feature = "msgraph"))]
-impl CalendarClient {
-    /// A client of a Graph account already open on `backend`, whose
-    /// server a test scripts.
-    pub(crate) fn over_msgraph(backend: crate::msgraph::backend::MsgraphBackend) -> Self {
-        let toml = "[accounts.a]\nmsgraph.auth.token.raw = \"made-up\"\n";
-        let mut config: Config = toml::from_str(toml).unwrap();
-        let account = config.accounts.remove("a").unwrap();
-        let mut client = Self::new(config, "a".into(), account, Backend::Auto).unwrap();
-        client.inner = Some(BackendClient::Msgraph(Box::new(backend)));
-        client
-    }
-
-    /// The Graph backend the client holds open, to read what it sent.
-    pub(crate) fn into_msgraph(self) -> crate::msgraph::backend::MsgraphBackend {
-        match self.inner {
-            Some(BackendClient::Msgraph(backend)) => *backend,
-            _ => panic!("no Graph backend open"),
-        }
     }
 }

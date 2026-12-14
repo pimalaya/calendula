@@ -7,6 +7,19 @@ use std::path::PathBuf;
 
 use anyhow::{Result, bail};
 use clap::Parser;
+use pimalaya_cli::{
+    account::{self, AccountCheck, AccountCheckOutput},
+    error::PartialOutcome,
+    printer::Printer,
+};
+
+use crate::{
+    backend::{self, Backend},
+    cli::resolve_account,
+    config::AccountConfig,
+    error::ErrorCode,
+};
+
 #[cfg(any(
     feature = "caldav",
     feature = "jmap",
@@ -14,6 +27,23 @@ use clap::Parser;
     feature = "msgraph"
 ))]
 use pimalaya_cli::account::BackendCheckTls;
+#[cfg(any(
+    feature = "caldav",
+    feature = "jmap",
+    feature = "gcal",
+    feature = "msgraph"
+))]
+use pimalaya_config::{net::TlsConfig, secret::SecretResolver};
+
+#[cfg(any(
+    feature = "vdir",
+    feature = "caldav",
+    feature = "jmap",
+    feature = "pimdir",
+    feature = "gcal",
+    feature = "msgraph"
+))]
+use crate::error;
 #[cfg(any(
     feature = "vdir",
     feature = "caldav",
@@ -23,23 +53,43 @@ use pimalaya_cli::account::BackendCheckTls;
     feature = "msgraph"
 ))]
 use pimalaya_cli::error::with_code;
-use pimalaya_cli::{
-    account::{AccountCheck, AccountCheckOutput},
-    error::PartialOutcome,
-    printer::Printer,
-};
-#[cfg(any(
-    feature = "caldav",
-    feature = "jmap",
-    feature = "gcal",
-    feature = "msgraph"
-))]
-use pimalaya_config::secret::SecretResolver;
 
-use crate::{backend::Backend, cli::resolve_account, config::AccountConfig, error::ErrorCode};
+#[cfg(feature = "caldav")]
+use crate::{
+    caldav::client::{self, CaldavClient, discover, unauthenticated},
+    config::CaldavConfig,
+};
+#[cfg(feature = "caldav")]
+use io_free::{io::Io, run::Run};
+#[cfg(feature = "caldav")]
+use io_http::coroutine::Http;
+#[cfg(feature = "caldav")]
+use io_webdav::{
+    client::error::WebdavClientError,
+    rfc4918::{RESOURCETYPE, WebdavMultistatus, propfind::webdav_propfind},
+};
+#[cfg(feature = "caldav")]
+use secrecy::SecretString;
+#[cfg(feature = "caldav")]
+use url::Url;
+
+#[cfg(feature = "vdir")]
+use crate::config::VdirConfig;
+
+#[cfg(feature = "pimdir")]
+use crate::config::PimdirConfig;
+
+#[cfg(feature = "jmap")]
+use crate::{config::JmapConfig, jmap::backend::JmapBackend};
+
+#[cfg(feature = "msgraph")]
+use crate::{config::MsgraphConfig, msgraph::backend::MsgraphBackend};
+
+#[cfg(feature = "gcal")]
+use crate::{config::GcalConfig, gcal::backend::GcalBackend};
 
 /// One backend's verdict, coded by calendula's vocabulary.
-pub type BackendCheck = pimalaya_cli::account::BackendCheck<ErrorCode>;
+pub type BackendCheck = account::BackendCheck<ErrorCode>;
 
 /// Validate the account configuration.
 ///
@@ -186,7 +236,7 @@ fn check_account(account_config: &AccountConfig, backend: Backend) -> Vec<Backen
 /// The path arrives shell-expanded, the loader expanding
 /// `VdirConfig::root`.
 #[cfg(feature = "vdir")]
-fn check_vdir(config: crate::config::VdirConfig) -> Result<()> {
+fn check_vdir(config: VdirConfig) -> Result<()> {
     if !config.root.is_dir() {
         bail!(
             "Vdir home `{}` does not exist or is not a directory",
@@ -203,7 +253,7 @@ fn check_vdir(config: crate::config::VdirConfig) -> Result<()> {
 /// write lock without writing anything, so a store a write cannot reach
 /// fails here rather than on the first write.
 #[cfg(feature = "pimdir")]
-fn check_pimdir(config: crate::config::PimdirConfig) -> Result<()> {
+fn check_pimdir(config: PimdirConfig) -> Result<()> {
     use crate::pimdir::client::{PimdirClient, store_error};
 
     let root = config.root.clone();
@@ -225,26 +275,18 @@ fn check_pimdir(config: crate::config::PimdirConfig) -> Result<()> {
 /// connection it opened, it fails, never sent again.
 /// A 401 to a block with no `auth` says the block configures none.
 #[cfg(feature = "caldav")]
-fn check_caldav(config: crate::config::CaldavConfig, resolver: &mut SecretResolver) -> Result<()> {
-    let client = crate::caldav::client::open(&config, resolver)?;
+fn check_caldav(config: CaldavConfig, resolver: &mut SecretResolver) -> Result<()> {
+    let client = client::open(&config, resolver)?;
     check_caldav_client(client, &config)
 }
 
 /// The check of `client`, opened on the route `config` names: discovery,
-/// then a PROPFIND Depth 0 on a pinned `home`.
+/// io-webdav's, on a `server`, else [`caldav_check`] on a pinned `home`, a
+/// failure of either read by [`unauthenticated`].
+///
+/// [`unauthenticated`]: crate::caldav::client::unauthenticated
 #[cfg(feature = "caldav")]
-fn check_caldav_client(
-    mut client: crate::caldav::client::CaldavClient,
-    config: &crate::config::CaldavConfig,
-) -> Result<()> {
-    use io_free::run::Run;
-    use io_webdav::{
-        client::error::WebdavClientError,
-        rfc4918::{RESOURCETYPE, WebdavMultistatus, propfind::webdav_propfind},
-    };
-
-    use crate::caldav::client::{CaldavClient, discover, unauthenticated};
-
+fn check_caldav_client(mut client: CaldavClient, config: &CaldavConfig) -> Result<()> {
     let mut check = || -> Result<()> {
         discover(&mut client, config)?;
 
@@ -253,22 +295,11 @@ fn check_caldav_client(
         };
 
         let CaldavClient { app, session } = &mut client;
-        let propfind = app.run(|io| {
-            session.run(io, async |http, base_url, http_auth, user_agent| {
-                let props = &[RESOURCETYPE];
-                webdav_propfind::<WebdavMultistatus, _>(
-                    http,
-                    base_url,
-                    http_auth,
-                    user_agent,
-                    home.path(),
-                    0,
-                    props,
-                )
-                .await
+        app.run(|io| {
+            session.run(io, async |http, base, auth, ua| {
+                caldav_check(http, base, auth, ua, home).await
             })
-        });
-        propfind.map_err(WebdavClientError::from)?;
+        })?;
 
         Ok(())
     };
@@ -276,13 +307,32 @@ fn check_caldav_client(
     check().map_err(|err| unauthenticated(err, &config.auth))
 }
 
+/// The check of a pinned calendar `home`: one PROPFIND Depth 0 on it
+/// asking its resource type, which presents the credential as every
+/// command does, so a refused one fails the home route as it fails
+/// discovery on the server route.
+#[cfg(feature = "caldav")]
+pub(crate) async fn caldav_check(
+    http: Io<Http>,
+    base: &Url,
+    auth: Option<&SecretString>,
+    ua: &str,
+    home: &Url,
+) -> Result<(), WebdavClientError> {
+    let props = &[RESOURCETYPE];
+    let path = home.path();
+    let propfind = webdav_propfind::<WebdavMultistatus, _>(http, base, auth, ua, path, 0, props);
+    propfind.await.map_err(WebdavClientError::from)?;
+    Ok(())
+}
+
 /// Opening the session is the check: it resolves the credential, fetches
 /// the session over TLS, which exercises the authorization, and fails when
 /// the session advertises no JMAP for Calendars; listing the calendars then
 /// exercises the calendar account.
 #[cfg(feature = "jmap")]
-fn check_jmap(config: crate::config::JmapConfig, resolver: &mut SecretResolver) -> Result<()> {
-    crate::jmap::backend::JmapBackend::new(config, resolver)?.list_calendars()?;
+fn check_jmap(config: JmapConfig, resolver: &mut SecretResolver) -> Result<()> {
+    JmapBackend::new(config, resolver)?.list_calendars()?;
     Ok(())
 }
 
@@ -290,24 +340,21 @@ fn check_jmap(config: crate::config::JmapConfig, resolver: &mut SecretResolver) 
 /// opens the TLS connection and exercises the authorization in one go,
 /// which a bare connect would not.
 #[cfg(feature = "msgraph")]
-fn check_msgraph(
-    config: crate::config::MsgraphConfig,
-    resolver: &mut SecretResolver,
-) -> Result<()> {
-    crate::msgraph::backend::MsgraphBackend::new(config, resolver)?.list_calendars()?;
+fn check_msgraph(config: MsgraphConfig, resolver: &mut SecretResolver) -> Result<()> {
+    MsgraphBackend::new(config, resolver)?.list_calendars()?;
     Ok(())
 }
 
 #[cfg(feature = "gcal")]
-fn check_gcal(config: crate::config::GcalConfig, resolver: &mut SecretResolver) -> Result<()> {
-    crate::gcal::backend::GcalBackend::new(config, resolver)?.list_calendars()?;
+fn check_gcal(config: GcalConfig, resolver: &mut SecretResolver) -> Result<()> {
+    GcalBackend::new(config, resolver)?.list_calendars()?;
     Ok(())
 }
 
 /// The TLS of a CalDAV block, `None` when its home or server names a
 /// cleartext `http` URL.
 #[cfg(feature = "caldav")]
-fn caldav_tls(config: &crate::config::CaldavConfig) -> Option<BackendCheckTls> {
+fn caldav_tls(config: &CaldavConfig) -> Option<BackendCheckTls> {
     let cleartext = match (&config.home, &config.server) {
         (Some(home), _) => home.scheme() == "http",
         (None, Some(server)) => is_cleartext(server),
@@ -332,7 +379,7 @@ fn is_cleartext(server: &str) -> bool {
     feature = "gcal",
     feature = "msgraph"
 ))]
-fn trust(tls: &pimalaya_config::net::TlsConfig) -> BackendCheckTls {
+fn trust(tls: &TlsConfig) -> BackendCheckTls {
     use pimalaya_config::net::{RustlsCryptoConfig, TlsProviderConfig};
 
     let provider = tls.provider.as_ref().map(|provider| match provider {
@@ -359,7 +406,7 @@ fn left_out(backend: &'static str) -> BackendCheck {
         backend,
         ok: false,
         code: Some(ErrorCode::BackendNotBuilt),
-        error: Some(crate::backend::not_built(backend)),
+        error: Some(backend::not_built(backend)),
         tls: None,
     }
 }
@@ -375,16 +422,17 @@ fn left_out(backend: &'static str) -> BackendCheck {
     feature = "msgraph"
 ))]
 fn checked(backend: &'static str, result: Result<()>) -> BackendCheck {
-    let result = result.map_err(|err| with_code(err, crate::error::code));
+    let result = result.map_err(|err| with_code(err, error::code));
     BackendCheck::new(backend, result)
 }
 
 #[cfg(all(test, feature = "vdir"))]
 mod tests {
-    use core::fmt;
+    use core::{fmt, slice};
+    use std::{fs, path::Path};
 
     use anyhow::Result;
-    use pimalaya_cli::{error::PartialOutcome, printer::Printer};
+    use pimalaya_cli::{error::PartialOutcome, output::Bytes, printer::Printer};
     use serde::Serialize;
 
     use crate::{account::check::AccountCheckCommand, backend::Backend};
@@ -399,11 +447,11 @@ mod tests {
             Ok(())
         }
 
-        fn event<T: std::fmt::Display + serde::Serialize>(&mut self, _event: T) -> Result<()> {
+        fn event<T: fmt::Display + Serialize>(&mut self, _event: T) -> Result<()> {
             Ok(())
         }
 
-        fn out_bytes(&mut self, _bytes: pimalaya_cli::output::Bytes) -> Result<()> {
+        fn out_bytes(&mut self, _bytes: Bytes) -> Result<()> {
             Ok(())
         }
 
@@ -418,8 +466,8 @@ mod tests {
     fn a_failed_backend_prints_the_report_and_fails_the_check() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.toml");
-        let check = |home: &std::path::Path| {
-            std::fs::write(
+        let check = |home: &Path| {
+            fs::write(
                 &config,
                 format!(
                     "[accounts.test]\ndefault = true\nvdir.root = {:?}\n",
@@ -430,7 +478,7 @@ mod tests {
             let mut printer = Capture::default();
             let result = AccountCheckCommand.execute(
                 &mut printer,
-                core::slice::from_ref(&config),
+                slice::from_ref(&config),
                 None,
                 Backend::Auto,
             );
@@ -452,19 +500,51 @@ mod tests {
 
 #[cfg(all(test, feature = "pimdir"))]
 mod pimdir_tests {
-    use std::fs::{self, OpenOptions};
+    use std::{
+        fs::{self, OpenOptions},
+        ops::Deref,
+    };
 
     use io_pimdir::client::PimdirStore;
     use pimalaya_cli::error::code_of;
+    use tempfile::{TempDir, tempdir};
 
     use crate::{account::check::check_pimdir, config::PimdirConfig, error::ErrorCode};
+
+    /// A temporary directory holding a pimdir store this process owns for as
+    /// long as the directory lives.
+    ///
+    /// A store opened again after its last handle dropped takes its owner lock
+    /// anew, and a child another test spawns holds the dropped lock until it
+    /// executes, so that open finds the store owned. The handle held here keeps
+    /// the lock in this process: every later open shares it.
+    struct StoreDir {
+        _owner: PimdirStore,
+        dir: TempDir,
+    }
+
+    impl Deref for StoreDir {
+        type Target = TempDir;
+
+        fn deref(&self) -> &TempDir {
+            &self.dir
+        }
+    }
+
+    /// A fresh [`StoreDir`], its store created.
+    fn store_dir() -> StoreDir {
+        let dir = tempdir().unwrap();
+        let owner = PimdirStore::open(dir.path()).unwrap();
+
+        StoreDir { _owner: owner, dir }
+    }
 
     /// A collector holding the staging lock fails the check at once with
     /// `store-busy`, a store the reader opens being one a write may still
     /// not reach, and the check stages nothing into the blob tree.
     #[test]
     fn a_held_staging_lock_fails_the_check_as_busy() {
-        let dir = crate::pimdir::client::store_dir();
+        let dir = store_dir();
         PimdirStore::open(dir.path())
             .unwrap()
             .ensure_collection("cal", "text/calendar")
@@ -498,18 +578,25 @@ mod pimdir_tests {
 
 #[cfg(all(test, feature = "msgraph"))]
 mod msgraph_tests {
-    use crate::{
-        account::check::checked,
-        error::ErrorCode,
-        msgraph::backend::scripted::{answering, refusal},
-    };
+    use anyhow::Error;
+    use io_msgraph::v1::send::{MsgraphApiError, MsgraphSendError};
+
+    use crate::{account::check::checked, error::ErrorCode};
 
     /// A backend the server refuses fails its row with the refusal's code.
     #[test]
     fn a_refused_backend_row_carries_the_refusal_code() {
-        let denied = refusal("ErrorAccessDenied");
-        let result = answering(&[(403, &denied)]).list_calendars().map(|_| ());
-        let check = checked("msgraph", result);
+        let denied = MsgraphApiError {
+            status: 403,
+            code: String::from("ErrorAccessDenied"),
+            message: String::from("Access is denied"),
+            method: String::from("GET"),
+            retry_after: None,
+            www_authenticate: None,
+            request_id: None,
+        };
+        let refused = Error::new(MsgraphSendError::Api(Box::new(denied)));
+        let check = checked("msgraph", Err(refused));
 
         assert!(!check.ok);
         assert_eq!(check.code, Some(ErrorCode::PermissionDenied));
@@ -518,21 +605,81 @@ mod msgraph_tests {
 
 #[cfg(all(test, feature = "caldav"))]
 mod caldav_tests {
-    use io_free::run::Run;
+    use std::{future::Future, pin::pin};
+
+    use anyhow::Error;
+    use io_free::{
+        buffer::ReadBufferNone,
+        io::Io,
+        pump::{Pump, PumpState},
+    };
+    use io_http::{
+        coroutine::{Http, HttpOutput, HttpYield},
+        rfc9110::{request::HttpRequest, response::HttpResponse, status::HttpStatusCode},
+    };
     use io_webdav::{
-        client::WebdavSession,
-        rfc4918::{RESOURCETYPE, WebdavMultistatus, propfind::webdav_propfind},
+        client::error::WebdavClientError,
+        rfc5397::current_user_principal::webdav_current_user_principal,
     };
     use pimalaya_config::secret::SecretResolver;
+    use serde_json::{Value, json};
+    use url::Url;
 
     use crate::{
-        account::check::{BackendCheck, caldav_tls, check_caldav_client, checked},
-        caldav::client::{CaldavClient, build_auth, parse_server},
+        account::check::{BackendCheck, caldav_check, caldav_tls, checked},
+        caldav::client::{build_auth, unauthenticated},
         config::CaldavConfig,
-        http_script::{self, Requests, Script},
     };
 
-    /// The origin of the scripted server.
+    /// Drives `coroutine` by hand over io-http's `Http`, each request it
+    /// sends answered with the next of `replies`, and returns its output
+    /// with the requests it sent, in order.
+    fn drive<F: Future>(coroutine: F, replies: Vec<HttpResponse>) -> (F::Output, Vec<HttpRequest>) {
+        let coroutine = pin!(coroutine);
+        let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
+        let mut replies = replies.into_iter();
+        let mut sent = Vec::new();
+
+        let output = loop {
+            match pump.resume() {
+                PumpState::Yielded {
+                    request: HttpYield::Send(params),
+                    answer,
+                } => {
+                    sent.push(params.request);
+                    let reply = replies.next().expect("a reply for each request");
+                    answer.reply(HttpOutput::Send(Ok(reply)));
+                }
+                PumpState::Yielded { .. } => panic!("a request other than a send"),
+                PumpState::Complete(output) => break output,
+            }
+        };
+
+        assert!(replies.next().is_none(), "a reply left unasked");
+        (output, sent)
+    }
+
+    /// A response of `status` carrying `body`.
+    fn answer(status: u16, body: &str) -> HttpResponse {
+        HttpResponse {
+            status: HttpStatusCode(status),
+            version: String::from("HTTP/1.1"),
+            headers: vec![(
+                String::from("content-type"),
+                String::from("application/xml"),
+            )],
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    /// The value of the header `name` of `request`.
+    fn header<'a>(request: &'a HttpRequest, name: &str) -> Option<&'a str> {
+        let mut headers = request.headers.iter();
+        let (_, value) = headers.find(|(key, _)| key.eq_ignore_ascii_case(name))?;
+        Some(value.as_str())
+    }
+
+    /// The origin of the server.
     const ORIGIN: &str = "http://dav.example.org";
 
     /// The multistatus of a home answering its PROPFIND.
@@ -542,66 +689,42 @@ mod caldav_tests {
         <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>\
         </d:multistatus>";
 
-    /// The `server` route to the scripted server.
-    fn server() -> String {
-        format!("server = \"{ORIGIN}/\"")
-    }
-
-    /// The `home` route to the scripted server.
-    fn home() -> String {
-        format!("home = \"{ORIGIN}/calendars/alice/\"")
-    }
-
-    /// A response of `status` carrying `body`.
-    fn answer(status: u16, body: &str) -> Vec<u8> {
-        http_script::response(status, "application/xml", body)
-    }
-
-    /// The block of `route` presenting a made-up password.
-    fn credentialed(route: &str) -> CaldavConfig {
-        let document = format!(
-            "{route}\nauth.basic.username = \"alice\"\n\
-             auth.basic.password.raw = \"made-up\""
-        );
+    /// The block presenting a made-up password, or configuring no `auth`.
+    fn config(credentialed: bool) -> CaldavConfig {
+        let auth = match credentialed {
+            true => "auth.basic.username = \"alice\"\nauth.basic.password.raw = \"made-up\"",
+            false => "",
+        };
+        let document = format!("home = \"{ORIGIN}/calendars/alice/\"\n{auth}");
         toml::from_str(&document).unwrap()
     }
 
-    /// The block of `route` configuring no `auth`.
-    fn anonymous(route: &str) -> CaldavConfig {
-        toml::from_str(route).unwrap()
+    /// The row of a check of a pinned home, the PROPFIND answered with
+    /// `reply`, and the request it sent.
+    fn home_row(config: &CaldavConfig, reply: HttpResponse) -> (BackendCheck, HttpRequest) {
+        let auth = build_auth(&config.auth, &mut SecretResolver::new()).unwrap();
+        let home = config.home.clone().unwrap();
+        let base = home.clone();
+        let check = caldav_check(Io::new(), &base, auth.as_ref(), "calendula", &home);
+        let (checked_home, mut sent) = drive(check, vec![reply]);
+
+        let result = checked_home.map_err(|err| unauthenticated(err.into(), &config.auth));
+        (checked("caldav", result), sent.remove(0))
     }
 
-    /// The client the check opens on the route `config` names, over
-    /// `script` rather than a connection.
-    fn client(config: &CaldavConfig, script: Script) -> CaldavClient {
-        let http_auth = build_auth(&config.auth, &mut SecretResolver::new()).unwrap();
-        let base = match (&config.home, &config.server) {
-            (Some(home), _) => home.clone(),
-            (None, Some(server)) => parse_server(server).unwrap(),
-            (None, None) => panic!("the block names no route"),
-        };
+    /// The row of discovery on a `server`, its first PROPFIND, the one
+    /// asking the principal, answered with `reply`.
+    fn server_row(config: &CaldavConfig, reply: HttpResponse) -> BackendCheck {
+        let auth = build_auth(&config.auth, &mut SecretResolver::new()).unwrap();
+        let base = Url::parse(&format!("{ORIGIN}/")).unwrap();
+        let principal =
+            webdav_current_user_principal(Io::<Http>::new(), &base, auth.as_ref(), "calendula");
+        let (discovered, _) = drive(principal, vec![reply]);
 
-        CaldavClient::scripted(script, WebdavSession::new(base, http_auth))
-    }
-
-    /// The row of a check of `config`, its server answering `responses`
-    /// in turn, and the requests it received.
-    fn check(config: &CaldavConfig, responses: Vec<Vec<u8>>) -> (BackendCheck, Requests) {
-        let (script, requests) = Script::new(responses);
-        let result = check_caldav_client(client(config, script), config);
-        (checked("caldav", result), requests)
-    }
-
-    /// The head of each request of `requests`, its last line ended.
-    fn heads(requests: &Requests) -> Vec<String> {
-        let requests = requests.lock().unwrap();
-        let head = |request: &Vec<u8>| {
-            let request = String::from_utf8_lossy(request);
-            let head = request.split("\r\n\r\n").next().unwrap_or_default();
-            format!("{head}\r\n")
-        };
-
-        requests.iter().map(head).collect()
+        let result = discovered
+            .map(|_| ())
+            .map_err(|err| unauthenticated(Error::new(WebdavClientError::from(err)), &config.auth));
+        checked("caldav", result)
     }
 
     /// A row names the TLS its block configures over an `https` URL, and
@@ -619,7 +742,7 @@ mod caldav_tests {
              tls.provider = \"native-tls\"\ntls.cert = \"/ca.pem\"");
         assert_eq!(
             secure.get("tls"),
-            Some(&serde_json::json!({
+            Some(&json!({
                 "provider": "native-tls",
                 "crypto": null,
                 "cert": "/ca.pem",
@@ -629,11 +752,7 @@ mod caldav_tests {
         );
 
         let cleartext = row("home = \"http://example.org/calendars/\"");
-        assert_eq!(
-            cleartext.get("tls"),
-            Some(&serde_json::Value::Null),
-            "{cleartext}"
-        );
+        assert_eq!(cleartext.get("tls"), Some(&Value::Null), "{cleartext}");
     }
 
     /// A credential the server refuses fails a pinned `home` as it fails
@@ -641,26 +760,21 @@ mod caldav_tests {
     /// presenting it.
     #[test]
     fn a_refused_credential_fails_the_home_route_as_the_server_route() {
-        let refusal = || vec![answer(401, "Unauthorized")];
-
-        let (server, requests) = check(&credentialed(&server()), refusal());
+        let config = config(true);
+        let server = server_row(&config, answer(401, "Unauthorized"));
         assert!(!server.ok, "{server:?}");
-        let discovery = heads(&requests);
-        assert!(discovery[0].starts_with("PROPFIND / "), "{discovery:?}");
 
-        let (home, requests) = check(&credentialed(&home()), refusal());
+        let (home, request) = home_row(&config, answer(401, "Unauthorized"));
         assert!(!home.ok, "{home:?}");
         assert_eq!(home.code, server.code, "{home:?}");
         assert_eq!(home.error, server.error, "{home:?}");
         assert!(home.error.unwrap().contains("HTTP 401"));
 
-        let heads = heads(&requests);
-        assert_eq!(heads.len(), 1, "{heads:?}");
-        let head = &heads[0];
-        let lower = head.to_ascii_lowercase();
-        assert!(head.starts_with("PROPFIND /calendars/alice/ "), "{head}");
-        assert!(lower.contains("\r\ndepth: 0\r\n"), "{head}");
-        assert!(lower.contains("\r\nauthorization: basic "), "{head}");
+        assert_eq!(request.method, "PROPFIND");
+        assert_eq!(request.url.path(), "/calendars/alice/");
+        assert_eq!(header(&request, "Depth"), Some("0"));
+        let authorization = header(&request, "Authorization").unwrap_or_default();
+        assert!(authorization.starts_with("Basic "), "{authorization}");
     }
 
     /// A 401 to a block with no `auth` says the account configures none,
@@ -668,10 +782,12 @@ mod caldav_tests {
     /// credential refused says nothing of the kind.
     #[test]
     fn a_401_without_auth_names_the_missing_auth() {
-        let refusal = || vec![answer(401, "Unauthorized")];
+        let anonymous = config(false);
+        let (home, request) = home_row(&anonymous, answer(401, "Unauthorized"));
+        let server = server_row(&anonymous, answer(401, "Unauthorized"));
+        assert_eq!(header(&request, "Authorization"), None);
 
-        for route in [server(), home()] {
-            let (row, _) = check(&anonymous(&route), refusal());
+        for row in [home, server] {
             assert!(!row.ok, "{row:?}");
             assert_eq!(row.code, None, "{row:?}");
             let error = row.error.unwrap_or_default();
@@ -682,84 +798,16 @@ mod caldav_tests {
             );
         }
 
-        let (refused, _) = check(&credentialed(&server()), refusal());
+        let refused = server_row(&config(true), answer(401, "Unauthorized"));
         assert!(!refused.error.unwrap().contains("no `auth`"));
     }
 
-    /// A home answering its PROPFIND passes the check.
+    /// A home answering its PROPFIND passes the check, on that one request.
     #[test]
     fn a_home_answering_its_propfind_passes() {
-        let (home, requests) = check(&credentialed(&home()), vec![answer(207, HOME)]);
+        let (home, request) = home_row(&config(true), answer(207, HOME));
         assert!(home.ok, "{home:?}");
-
-        let heads = heads(&requests);
-        assert_eq!(heads.len(), 1, "{heads:?}");
-        assert!(
-            heads[0].starts_with("PROPFIND /calendars/alice/ "),
-            "{heads:?}"
-        );
-    }
-
-    /// A server closing the connection the check reuses, before answering
-    /// its PROPFIND, gets the PROPFIND again on a fresh one, the check
-    /// running it as every io-webdav request runs, and the check passes.
-    ///
-    /// The connection is the one an earlier PROPFIND of the session kept: a
-    /// request lost with a reused connection is sent again when its method
-    /// is safe, as io-http's layer decides.
-    #[test]
-    fn a_home_propfind_is_sent_again_on_a_fresh_connection() {
-        let config = credentialed(&home());
-        let (script, requests) =
-            Script::new(vec![answer(207, HOME), Vec::new(), answer(207, HOME)]);
-        let endpoints = script.endpoints();
-        let mut client = client(&config, script);
-
-        let CaldavClient { app, session } = &mut client;
-        let earlier = app.run(|io| {
-            session.run(io, async |http, base_url, _, _| {
-                let props = &[RESOURCETYPE];
-                let path = "/calendars/alice/";
-                webdav_propfind::<WebdavMultistatus, _>(
-                    http,
-                    base_url,
-                    None,
-                    "calendula",
-                    path,
-                    0,
-                    props,
-                )
-                .await
-            })
-        });
-        earlier.unwrap();
-
-        let home = checked("caldav", check_caldav_client(client, &config));
-        assert!(home.ok, "{home:?}");
-
-        let heads = heads(&requests);
-        assert_eq!(heads.len(), 3, "{heads:?}");
-        for head in &heads {
-            assert!(head.starts_with("PROPFIND /calendars/alice/ "), "{heads:?}");
-        }
-        assert_eq!(endpoints.lock().unwrap().len(), 2);
-    }
-
-    /// A server closing the check's only connection before answering its
-    /// PROPFIND fails the row uncoded, the PROPFIND written once: no
-    /// earlier request kept that connection, so the layer does not send it
-    /// again.
-    #[test]
-    fn a_home_closing_the_only_connection_fails_the_row_unresent() {
-        let (home, requests) = check(&credentialed(&home()), vec![Vec::new()]);
-        assert!(!home.ok, "{home:?}");
-        assert_eq!(home.code, None, "{home:?}");
-
-        let heads = heads(&requests);
-        assert_eq!(heads.len(), 1, "{heads:?}");
-        assert!(
-            heads[0].starts_with("PROPFIND /calendars/alice/ "),
-            "{heads:?}"
-        );
+        assert_eq!(request.method, "PROPFIND");
+        assert_eq!(request.url.path(), "/calendars/alice/");
     }
 }

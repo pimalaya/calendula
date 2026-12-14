@@ -5,9 +5,6 @@
 //! the session, read when the client opens and refused when it serves no
 //! calendars.
 
-#[cfg(test)]
-use std::sync::Arc;
-
 use anyhow::{Result, bail};
 use base64_codec::codec::Base64Codec;
 use io_free::run::Run;
@@ -32,27 +29,6 @@ pub struct JmapClient {
     pub app: App<'static>,
     /// The credential, the session and the connections.
     pub state: JmapClientState,
-}
-
-#[cfg(test)]
-impl JmapClient {
-    /// A client over `script` addressing `session` with `http_auth`, its
-    /// idle connections reused unchecked so that each read takes the next
-    /// canned response.
-    pub fn from_parts(
-        script: crate::http_script::Script,
-        http_auth: SecretString,
-        session: JmapSession,
-    ) -> Self {
-        let mut state = JmapClientState::new(http_auth);
-        state.session = Some(Arc::new(session));
-        state.http.probe = false;
-
-        Self {
-            app: App::scripted(script),
-            state,
-        }
-    }
 }
 
 /// Opens a JMAP client and reads its session, a bare server name
@@ -134,15 +110,15 @@ pub fn http_auth(config: JmapAuthConfig, resolver: &mut SecretResolver) -> Resul
 #[cfg(test)]
 mod tests {
     use pimalaya_config::secret::Secret;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
-    use super::*;
+    use crate::jmap::client::*;
 
     /// A session without the calendars capability, or naming no account
     /// for it, is refused naming the capability.
     #[test]
     fn a_session_without_calendars_is_refused_naming_the_capability() {
-        let session = |capabilities: serde_json::Value, primary: serde_json::Value| {
+        let session = |capabilities: Value, primary: Value| {
             serde_json::from_value::<JmapSession>(json!({
                 "username": "", "accounts": {}, "capabilities": capabilities,
                 "primaryAccounts": primary, "apiUrl": "https://jmap.example.org/api/",

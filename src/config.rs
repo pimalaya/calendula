@@ -655,6 +655,19 @@ mod tests {
 
     use crate::config::*;
 
+    #[cfg(any(
+        feature = "vdir",
+        feature = "caldav",
+        feature = "jmap",
+        feature = "pimdir",
+        feature = "gcal",
+        feature = "msgraph"
+    ))]
+    use std::env;
+
+    #[cfg(all(feature = "caldav", feature = "gcal"))]
+    use pimalaya_config::net::TlsProviderConfig;
+
     /// The home directory the tilde in a test path stands for.
     #[cfg(any(
         feature = "vdir",
@@ -665,7 +678,7 @@ mod tests {
         feature = "msgraph"
     ))]
     fn home() -> PathBuf {
-        let home = std::env::var("HOME").expect("HOME must be set to expand a tilde");
+        let home = env::var("HOME").expect("HOME must be set to expand a tilde");
         PathBuf::from(home)
     }
 
@@ -807,14 +820,11 @@ mod tests {
 
         assert!(matches!(
             caldav.provider,
-            Some(pimalaya_config::net::TlsProviderConfig::NativeTls)
+            Some(TlsProviderConfig::NativeTls)
         ));
         assert_eq!(caldav.cert, Some(PathBuf::from("/dav.pem")));
         assert_eq!(caldav.client.unwrap().key, PathBuf::from("/me.key"));
-        assert!(matches!(
-            gcal.provider,
-            Some(pimalaya_config::net::TlsProviderConfig::NativeTls)
-        ));
+        assert!(matches!(gcal.provider, Some(TlsProviderConfig::NativeTls)));
         assert_eq!(gcal.cert, Some(PathBuf::from("/ca.pem")));
     }
 

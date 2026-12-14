@@ -89,7 +89,7 @@ impl CalendarUpdateCommand {
 mod tests {
     use clap::{CommandFactory, Parser, error::ErrorKind};
 
-    use super::CalendarUpdateCommand;
+    use crate::shared::calendar::update::CalendarUpdateCommand;
 
     fn parse(args: &[&str]) -> Result<Option<String>, ErrorKind> {
         CalendarUpdateCommand::try_parse_from([&["update"], args].concat())

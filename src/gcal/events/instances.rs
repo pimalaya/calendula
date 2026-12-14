@@ -131,7 +131,7 @@ impl fmt::Display for GcalInstancesOutput {
 mod tests {
     use serde_json::json;
 
-    use super::*;
+    use crate::gcal::events::instances::*;
 
     /// The instances print as Google sent them, the time pairs nested as
     /// Google nests them, the text reading a timestamp or a date.

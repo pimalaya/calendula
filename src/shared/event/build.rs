@@ -141,11 +141,11 @@ mod tests {
 
     use anyhow::Result;
     use clap::Parser;
-    use pimalaya_cli::printer::Printer;
+    use pimalaya_cli::{output::Bytes, printer::Printer};
     use serde::Serialize;
     use serde_json::Value;
 
-    use super::EventBuildCommand;
+    use crate::shared::event::build::EventBuildCommand;
 
     /// A printer keeping what it was handed, as JSON.
     #[derive(Default)]
@@ -157,11 +157,11 @@ mod tests {
             Ok(())
         }
 
-        fn event<T: std::fmt::Display + serde::Serialize>(&mut self, _event: T) -> Result<()> {
+        fn event<T: fmt::Display + Serialize>(&mut self, _event: T) -> Result<()> {
             Ok(())
         }
 
-        fn out_bytes(&mut self, _bytes: pimalaya_cli::output::Bytes) -> Result<()> {
+        fn out_bytes(&mut self, _bytes: Bytes) -> Result<()> {
             Ok(())
         }
 
@@ -208,8 +208,8 @@ mod tests {
         assert_eq!(events.len(), 1, "{out}");
 
         let event = &events[0];
-        assert_eq!(event["id"], serde_json::Value::Null, "{out}");
-        assert_eq!(event["calendarId"], serde_json::Value::Null, "{out}");
+        assert_eq!(event["id"], Value::Null, "{out}");
+        assert_eq!(event["calendarId"], Value::Null, "{out}");
         assert_eq!(event["uid"], "1@example.org");
         assert_eq!(event["summary"], "Review");
         assert_eq!(event["start"], "2026-10-19T09:00:00+02:00");

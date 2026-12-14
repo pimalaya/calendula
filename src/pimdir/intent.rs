@@ -233,7 +233,7 @@ mod tests {
     use io_pimdir::codec::{PimdirActionHandle, PimdirStoreIdentity};
     use serde_json::json;
 
-    use super::*;
+    use crate::pimdir::intent::*;
 
     const STORE_ID: &str = "e2646df031cd876334410c4df14ebd86";
 

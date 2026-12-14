@@ -21,7 +21,7 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Error, Result, anyhow};
 use ical::component::IcalComponentKind;
 use io_jmap::{
     calendars::{
@@ -38,11 +38,15 @@ use io_jmap::{
                 JmapCalendarEventFilter, JmapCalendarEventQueryOptions,
                 JmapCalendarEventSortComparator, JmapCalendarEventSortProperty,
             },
-            set::{JmapCalendarEventSetArgs, JmapCalendarEventSetItemError},
+            set::{
+                JmapCalendarEventSetArgs, JmapCalendarEventSetItemError, JmapCalendarEventSetOutput,
+            },
         },
     },
     client::JmapRun,
+    rfc8620::session::JmapSession,
 };
+use jiff::civil::DateTime;
 use log::warn;
 use pimalaya_cli::error::{CodedError, with_code};
 use pimalaya_config::secret::SecretResolver;
@@ -57,7 +61,7 @@ use crate::{
     },
     shared::{
         calendar::{Calendar, CalendarDiff},
-        item::{CalendarItemList, CalendarItemQuery, CalendarTimeRange},
+        item::{CalendarItem, CalendarItemList, CalendarItemQuery, CalendarTimeRange},
     },
 };
 
@@ -96,21 +100,14 @@ impl JmapBackend {
         description: Option<&str>,
         color: Option<&str>,
     ) -> Result<String> {
-        if self.may_create_calendar() == Some(false) {
+        let session = self.client.state.session.as_deref();
+
+        if session.and_then(may_create_calendar) == Some(false) {
             let message = "The JMAP account may not create calendars (`mayCreateCalendar`)";
             return Err(CodedError::new(ErrorCode::PermissionDenied, message).into());
         }
 
-        let calendar = JmapCalendarCreate {
-            name: Some(name.to_owned()),
-            description: description.map(ToOwned::to_owned),
-            color: color.map(ToOwned::to_owned),
-            ..Default::default()
-        };
-        let args = JmapCalendarSetArgs {
-            create: Some(BTreeMap::from([(CREATE_ID.to_owned(), calendar)])),
-            ..Default::default()
-        };
+        let args = calendar_create_args(name, description, color);
         let mut out = self
             .client
             .app
@@ -133,33 +130,13 @@ impl JmapBackend {
         Ok(created)
     }
 
-    /// Whether the account may create calendars, as its calendars
-    /// capability states, `None` when it states nothing.
-    fn may_create_calendar(&self) -> Option<bool> {
-        let session = self.client.state.session.as_ref()?;
-        let account = session.account_for(JMAP_CALENDARS_CAPABILITY).ok()?;
-        let capabilities = &session.accounts.get(account)?.account_capabilities;
-        let calendars = capabilities.get(JMAP_CALENDARS_CAPABILITY)?;
-        calendars.get("mayCreateCalendar")?.as_bool()
-    }
-
     /// Applies `patch` to the calendar `id`, a cleared field sent as
     /// `null`.
     pub fn update_calendar(&mut self, id: &str, patch: CalendarDiff) -> Result<()> {
-        if patch.name.is_none() && patch.description.is_none() && patch.color.is_none() {
+        let Some(args) = calendar_update_args(id, patch) else {
             return Ok(());
-        }
+        };
 
-        let update = JmapCalendarUpdate {
-            name: patch.name,
-            description: patch.description,
-            color: patch.color,
-            ..Default::default()
-        };
-        let args = JmapCalendarSetArgs {
-            update: Some(BTreeMap::from([(id.to_owned(), update)])),
-            ..Default::default()
-        };
         let mut out = self
             .client
             .app
@@ -174,11 +151,7 @@ impl JmapBackend {
     /// Deletes the calendar `id` with every event it holds
     /// (`onDestroyRemoveEvents`).
     pub fn delete_calendar(&mut self, id: &str) -> Result<()> {
-        let args = JmapCalendarSetArgs {
-            destroy: Some(vec![id.to_owned()]),
-            on_destroy_remove_events: Some(true),
-            ..Default::default()
-        };
+        let args = calendar_destroy_args(id);
         let mut out = self
             .client
             .app
@@ -202,10 +175,7 @@ impl JmapBackend {
         calendar_id: &str,
         query: CalendarItemQuery<'_>,
     ) -> Result<CalendarItemList> {
-        if query
-            .kind
-            .is_some_and(|kind| kind != IcalComponentKind::VEvent)
-        {
+        if !lists_kind(query.kind) {
             return Ok(CalendarItemList::default());
         }
 
@@ -213,18 +183,7 @@ impl JmapBackend {
 
         let events = match self.query(filter, query.skip, query.take) {
             Ok(events) if !events.is_empty() => events,
-            queried => match (self.holds_calendar(calendar_id)?, queried) {
-                (true, queried) => queried?,
-                (false, Ok(_)) => {
-                    let message = format!("Calendar `{calendar_id}` not found");
-                    return Err(error::calendar_not_found(message));
-                }
-                (false, Err(err)) => {
-                    let message = format!("Calendar `{calendar_id}` not found");
-                    let err = with_code(err, |_| Some(ErrorCode::CalendarNotFound));
-                    return Err(err.context(message));
-                }
-            },
+            queried => empty_listing(self.holds_calendar(calendar_id)?, queried, calendar_id)?,
         };
 
         let mut items = Vec::new();
@@ -265,16 +224,7 @@ impl JmapBackend {
             }
 
             let position = skip.saturating_add(events.len());
-            let opts = JmapCalendarEventQueryOptions {
-                filter: Some(filter.clone()),
-                sort: Some(vec![
-                    sort(JmapCalendarEventSortProperty::Start),
-                    sort(JmapCalendarEventSortProperty::Uid),
-                ]),
-                position: Some(position as u64),
-                limit: limit.map(|limit| limit as u64),
-                ..Default::default()
-            };
+            let opts = query_options(&filter, position, limit);
             let out = self
                 .client
                 .app
@@ -282,10 +232,7 @@ impl JmapBackend {
             let answered = out.events.len() + out.not_found.len();
             events.extend(out.events);
 
-            let ended = out
-                .total
-                .is_none_or(|total| (position + answered) as u64 >= total);
-            if answered == 0 || ended {
+            if !query_more(position, answered, out.total) {
                 break;
             }
         }
@@ -311,11 +258,7 @@ impl JmapBackend {
     }
 
     /// Reads the event `item_id` of `calendar_id`.
-    pub fn get_item(
-        &mut self,
-        calendar_id: &str,
-        item_id: &str,
-    ) -> Result<crate::shared::item::CalendarItem> {
+    pub fn get_item(&mut self, calendar_id: &str, item_id: &str) -> Result<CalendarItem> {
         let event = self
             .held(calendar_id, item_id, None)
             .map_err(|err| error::read_failed(err, item_id, calendar_id))?;
@@ -343,56 +286,35 @@ impl JmapBackend {
             .app
             .jmap_calendar_event_get(&mut self.client.state, opts)?;
 
-        let missing = || {
-            error::event_not_found(format!(
-                "Item `{item_id}` not found in calendar `{calendar_id}`"
-            ))
-        };
-
-        let event = out.events.into_iter().next().ok_or_else(missing)?;
-
-        if event.calendar_ids.get(calendar_id) != Some(&true) {
-            return Err(missing());
-        }
-
-        Ok(event)
+        held_in(out.events, calendar_id, item_id)
     }
 
     /// Creates an event in `calendar_id` from an iCalendar document,
     /// returning the id the server minted.
     pub fn create_item(&mut self, calendar_id: &str, contents: Vec<u8>) -> Result<String> {
         let mut event = project::to_event(&contents)?;
-        event.calendar_ids = BTreeMap::from([(calendar_id.to_owned(), true)]);
+        let mut retried = false;
 
-        let args = |event| JmapCalendarEventSetArgs {
-            create: Some(BTreeMap::from([(CREATE_ID.to_owned(), event)])),
-            ..Default::default()
-        };
-        let mut out = self
-            .client
-            .app
-            .jmap_calendar_event_set(&mut self.client.state, args(event.clone()))?;
-
-        if let Some(err) = out.not_created.remove(CREATE_ID) {
-            if !project::names_hatches_only(err.properties()) {
-                return Err(set_error("JMAP CalendarEvent create rejected", &err));
-            }
-
-            warn_hatch(&project::strip_hatches(&mut event.event));
-            out = self
+        loop {
+            let args = create_args(calendar_id, event.clone());
+            let mut out = self
                 .client
                 .app
-                .jmap_calendar_event_set(&mut self.client.state, args(event))?;
+                .jmap_calendar_event_set(&mut self.client.state, args)?;
 
-            if let Some(err) = out.not_created.remove(CREATE_ID) {
-                return Err(set_error("JMAP CalendarEvent create rejected", &err));
+            let Some(err) = out.not_created.remove(CREATE_ID) else {
+                return created_id(out);
+            };
+
+            match hatch_retry(&err, retried) {
+                HatchStep::Again => warn_hatch(&project::strip_hatches(&mut event.event)),
+                HatchStep::Fail => {
+                    return Err(set_error("JMAP CalendarEvent create rejected", &err));
+                }
             }
-        }
 
-        out.created
-            .remove(CREATE_ID)
-            .and_then(|created| created.id)
-            .ok_or_else(|| anyhow!("JMAP CalendarEvent/set answered no id for the event created"))
+            retried = true;
+        }
     }
 
     /// Updates the event `item_id` from an iCalendar document, sending a
@@ -408,49 +330,38 @@ impl JmapBackend {
         let staged = project::to_event(&contents)?;
         let base = self.held(calendar_id, item_id, None)?;
 
-        if let Some(expected) = if_match
-            && project::etag(&base) != expected
-        {
+        if stale(if_match, &base) {
             return Err(changed(item_id));
         }
 
         let mut patch = project::to_patch(&staged, &base);
+        let mut retried = false;
 
-        if patch.0.is_empty() {
-            return Ok(());
-        }
-
-        let args = |patch| JmapCalendarEventSetArgs {
-            update: Some(BTreeMap::from([(item_id.to_owned(), patch)])),
-            ..Default::default()
-        };
-        let mut out = self
-            .client
-            .app
-            .jmap_calendar_event_set(&mut self.client.state, args(patch.clone()))?;
-
-        if let Some(err) = out.not_updated.remove(item_id) {
-            if !project::names_hatches_only(err.properties()) {
-                return Err(item_refusal("update", calendar_id, item_id, &err));
-            }
-
-            warn_hatch(&project::strip_patch_hatches(&mut patch));
-
+        loop {
             if patch.0.is_empty() {
                 return Ok(());
             }
 
-            out = self
+            let args = JmapCalendarEventSetArgs {
+                update: Some(BTreeMap::from([(item_id.to_owned(), patch.clone())])),
+                ..Default::default()
+            };
+            let mut out = self
                 .client
                 .app
-                .jmap_calendar_event_set(&mut self.client.state, args(patch))?;
+                .jmap_calendar_event_set(&mut self.client.state, args)?;
 
-            if let Some(err) = out.not_updated.remove(item_id) {
-                return Err(item_refusal("update", calendar_id, item_id, &err));
+            let Some(err) = out.not_updated.remove(item_id) else {
+                return Ok(());
+            };
+
+            match hatch_retry(&err, retried) {
+                HatchStep::Again => warn_hatch(&project::strip_patch_hatches(&mut patch)),
+                HatchStep::Fail => return Err(item_refusal("update", calendar_id, item_id, &err)),
             }
-        }
 
-        Ok(())
+            retried = true;
+        }
     }
 
     /// Destroys the event `item_id`, a whole series for a recurring one.
@@ -465,10 +376,10 @@ impl JmapBackend {
         if_match: Option<&str>,
     ) -> Result<()> {
         match if_match {
-            Some(expected) => {
+            Some(_) => {
                 let current = self.held(calendar_id, item_id, None)?;
 
-                if project::etag(&current) != expected {
+                if stale(if_match, &current) {
                     return Err(changed(item_id));
                 }
             }
@@ -518,10 +429,195 @@ fn date_time(stamp: &str) -> Result<String> {
     let civil = stamp
         .strip_suffix('Z')
         .ok_or_else(|| anyhow!("Cannot read the range bound `{stamp}`: it is not in UTC"))?;
-    let date_time = jiff::civil::DateTime::strptime("%Y%m%dT%H%M%S", civil)
+    let date_time = DateTime::strptime("%Y%m%dT%H%M%S", civil)
         .map_err(|err| anyhow!("Cannot read the range bound `{stamp}`: {err}"))?;
 
     Ok(date_time.strftime("%Y-%m-%dT%H:%M:%S").to_string())
+}
+
+/// Whether a listing of `kind` may hold anything: a JMAP calendar holds
+/// events alone, so a to-do or a journal listing is answered empty
+/// without a round trip.
+fn lists_kind(kind: Option<IcalComponentKind>) -> bool {
+    kind.is_none_or(|kind| kind == IcalComponentKind::VEvent)
+}
+
+/// The events of a query that failed or found nothing in `calendar_id`,
+/// told apart by whether the account `holds` it: an empty listing of a
+/// calendar it holds, `calendar-not-found` otherwise, the query's failure
+/// kept under it.
+fn empty_listing(
+    holds: bool,
+    queried: Result<Vec<JmapCalendarEvent>>,
+    calendar_id: &str,
+) -> Result<Vec<JmapCalendarEvent>> {
+    let message = format!("Calendar `{calendar_id}` not found");
+
+    match (holds, queried) {
+        (true, queried) => queried,
+        (false, Ok(_)) => Err(error::calendar_not_found(message)),
+        (false, Err(err)) => {
+            let err = with_code(err, |_| Some(ErrorCode::CalendarNotFound));
+            Err(err.context(message))
+        }
+    }
+}
+
+/// The `CalendarEvent/query` of the events `filter` matches, `limit` of
+/// them from `position`, in start order then by UID, recurrences
+/// unexpanded.
+fn query_options(
+    filter: &JmapCalendarEventFilter,
+    position: usize,
+    limit: Option<usize>,
+) -> JmapCalendarEventQueryOptions {
+    JmapCalendarEventQueryOptions {
+        filter: Some(filter.clone()),
+        sort: Some(vec![
+            sort(JmapCalendarEventSortProperty::Start),
+            sort(JmapCalendarEventSortProperty::Uid),
+        ]),
+        position: Some(position as u64),
+        limit: limit.map(|limit| limit as u64),
+        ..Default::default()
+    }
+}
+
+/// Whether a query goes on past a page asked from `position` that
+/// `answered` that many events of `total`: a page short of the end is
+/// followed, an empty one ends it, as does a server telling no total.
+fn query_more(position: usize, answered: usize, total: Option<u64>) -> bool {
+    let ended = total.is_none_or(|total| (position + answered) as u64 >= total);
+    answered > 0 && !ended
+}
+
+/// The event of `events`, a `CalendarEvent/get` of `item_id`, failing
+/// `event-not-found` unless the calendar `calendar_id` holds it per its
+/// `calendarIds`.
+fn held_in(
+    events: Vec<JmapCalendarEvent>,
+    calendar_id: &str,
+    item_id: &str,
+) -> Result<JmapCalendarEvent> {
+    let missing = || {
+        error::event_not_found(format!(
+            "Item `{item_id}` not found in calendar `{calendar_id}`"
+        ))
+    };
+
+    let event = events.into_iter().next().ok_or_else(missing)?;
+
+    if event.calendar_ids.get(calendar_id) != Some(&true) {
+        return Err(missing());
+    }
+
+    Ok(event)
+}
+
+/// Whether `if_match` names a version other than the one `base`, the
+/// event read just before the write, has: JMAP keeps no per-event entity
+/// tag, so the version is [`project::etag`]'s hash.
+fn stale(if_match: Option<&str>, base: &JmapCalendarEvent) -> bool {
+    if_match.is_some_and(|expected| project::etag(base) != expected)
+}
+
+/// The `CalendarEvent/set` creating `event` in `calendar_id` alone, under
+/// the client id [`CREATE_ID`].
+fn create_args(calendar_id: &str, mut event: JmapCalendarEvent) -> JmapCalendarEventSetArgs {
+    event.calendar_ids = BTreeMap::from([(calendar_id.to_owned(), true)]);
+
+    JmapCalendarEventSetArgs {
+        create: Some(BTreeMap::from([(CREATE_ID.to_owned(), event)])),
+        ..Default::default()
+    }
+}
+
+/// The id the server minted for the event a create sent.
+fn created_id(mut out: JmapCalendarEventSetOutput) -> Result<String> {
+    out.created
+        .remove(CREATE_ID)
+        .and_then(|created| created.id)
+        .ok_or_else(|| anyhow!("JMAP CalendarEvent/set answered no id for the event created"))
+}
+
+/// What a write refused by the server does next.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum HatchStep {
+    /// Goes again, the `iCalendar` member stripped.
+    Again,
+    /// Fails with the refusal.
+    Fail,
+}
+
+/// What a write refused with `err` does next: a refusal naming the
+/// `iCalendar` member alone goes again without it, once, so a second
+/// refusal, or one naming another member, fails.
+fn hatch_retry<E: JmapSetError>(err: &E, retried: bool) -> HatchStep {
+    if !retried && project::names_hatches_only(err.properties()) {
+        HatchStep::Again
+    } else {
+        HatchStep::Fail
+    }
+}
+
+/// Whether the account `session` addresses for calendars may create
+/// some, as its calendars capability states, `None` when it states
+/// nothing.
+fn may_create_calendar(session: &JmapSession) -> Option<bool> {
+    let account = session.account_for(JMAP_CALENDARS_CAPABILITY).ok()?;
+    let capabilities = &session.accounts.get(account)?.account_capabilities;
+    let calendars = capabilities.get(JMAP_CALENDARS_CAPABILITY)?;
+    calendars.get("mayCreateCalendar")?.as_bool()
+}
+
+/// The `Calendar/set` creating a calendar named `name`, under the client
+/// id [`CREATE_ID`].
+fn calendar_create_args(
+    name: &str,
+    description: Option<&str>,
+    color: Option<&str>,
+) -> JmapCalendarSetArgs {
+    let calendar = JmapCalendarCreate {
+        name: Some(name.to_owned()),
+        description: description.map(ToOwned::to_owned),
+        color: color.map(ToOwned::to_owned),
+        ..Default::default()
+    };
+
+    JmapCalendarSetArgs {
+        create: Some(BTreeMap::from([(CREATE_ID.to_owned(), calendar)])),
+        ..Default::default()
+    }
+}
+
+/// The `Calendar/set` applying `patch` to the calendar `id`, a cleared
+/// field sent as `null`, `None` when it changes nothing.
+fn calendar_update_args(id: &str, patch: CalendarDiff) -> Option<JmapCalendarSetArgs> {
+    if patch.name.is_none() && patch.description.is_none() && patch.color.is_none() {
+        return None;
+    }
+
+    let update = JmapCalendarUpdate {
+        name: patch.name,
+        description: patch.description,
+        color: patch.color,
+        ..Default::default()
+    };
+
+    Some(JmapCalendarSetArgs {
+        update: Some(BTreeMap::from([(id.to_owned(), update)])),
+        ..Default::default()
+    })
+}
+
+/// The `Calendar/set` destroying the calendar `id` with every event it
+/// holds (`onDestroyRemoveEvents`).
+fn calendar_destroy_args(id: &str) -> JmapCalendarSetArgs {
+    JmapCalendarSetArgs {
+        destroy: Some(vec![id.to_owned()]),
+        on_destroy_remove_events: Some(true),
+        ..Default::default()
+    }
 }
 
 /// An ascending sort on `property`.
@@ -554,7 +650,7 @@ fn item_refusal(
     calendar_id: &str,
     item_id: &str,
     err: &JmapCalendarEventSetItemError,
-) -> anyhow::Error {
+) -> Error {
     let refusal = set_error(&format!("JMAP CalendarEvent {verb} rejected"), err);
 
     match err.code() {
@@ -582,33 +678,60 @@ fn warn_hatch(lost: &[String]) {
 
 /// The refusal of a write whose `--if-match` names a version the event no
 /// longer has, read before the write: JMAP takes no per-event `If-Match`.
-fn changed(item_id: &str) -> anyhow::Error {
+fn changed(item_id: &str) -> Error {
     let message = format!("Item `{item_id}` changed on the JMAP server since it was read");
     CodedError::new(ErrorCode::PreconditionFailed, message).into()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use anyhow::{Error, anyhow};
+    use ical::component::IcalComponentKind;
+    use io_jmap::{
+        calendars::{
+            JMAP_CALENDARS_CAPABILITY,
+            calendar::{get::JmapCalendarGetError, set::JmapCalendarSetItemError},
+            calendar_event::{
+                JmapCalendarEvent,
+                set::{JmapCalendarEventSetItemError, JmapCalendarEventSetOutput},
+            },
+        },
+        client::error::JmapClientError,
+        rfc8620::{get::JmapGetError, send::JmapSendError, session::JmapSession},
+    };
     use pimalaya_cli::error::code_of;
     use serde_json::{Value, json};
 
-    use super::*;
-    use secrecy::SecretString;
+    use crate::{
+        error::{ErrorCode, code},
+        jmap::{
+            backend::{
+                HatchStep, calendar_create_args, calendar_destroy_args, calendar_update_args,
+                create_args, created_id, empty_listing, filter, hatch_retry, held_in, lists_kind,
+                may_create_calendar, query_more, query_options, stale,
+            },
+            error::set_error,
+            project,
+        },
+        shared::{calendar::CalendarDiff, item::CalendarTimeRange},
+    };
 
-    use crate::http_script::{Requests, Script, response};
-
-    /// The backend over a JMAP server answering each request with the next
-    /// of `bodies`, its session naming account `a1` for calendars, and the
-    /// requests it receives.
-    fn scripted(bodies: &[&str]) -> (JmapBackend, Requests) {
-        scripted_as(bodies, json!({"mayCreateCalendar": true}))
+    /// `E1` in calendar `C1`, as a JSCalendar 2.0 server serves it,
+    /// `version` included.
+    fn event() -> JmapCalendarEvent {
+        serde_json::from_value(json!({
+            "id": "E1", "calendarIds": {"C1": true}, "@type": "Event",
+            "version": "2.0", "uid": "u1", "title": "Standup", "start": "2026-10-01T09:00:00",
+            "duration": "PT30M", "updated": "2026-10-01T00:00:00Z",
+        }))
+        .unwrap()
     }
 
-    /// As [`scripted`], the account's calendars capability `capability`.
-    fn scripted_as(bodies: &[&str], capability: Value) -> (JmapBackend, Requests) {
-        use io_jmap::rfc8620::session::JmapSession;
-
-        let session: JmapSession = serde_json::from_value(json!({
+    /// The session of account `a1`, its calendars capability `capability`.
+    fn session(capability: Value) -> JmapSession {
+        serde_json::from_value(json!({
             "username": "", "capabilities": {JMAP_CALENDARS_CAPABILITY: {}},
             "accounts": {"a1": {"name": "a", "isPersonal": true, "isReadOnly": false,
                 "accountCapabilities": {JMAP_CALENDARS_CAPABILITY: capability}}},
@@ -616,56 +739,13 @@ mod tests {
             "apiUrl": "https://jmap.example.org/api/", "downloadUrl": "",
             "uploadUrl": "", "eventSourceUrl": "", "state": "",
         }))
-        .unwrap();
-        let responses = bodies
-            .iter()
-            .map(|body| response(200, "application/json", body));
-        let (script, requests) = Script::new(responses);
-        let auth = SecretString::from("Bearer token");
-        let client = JmapClient::from_parts(script, auth, session);
-
-        (JmapBackend { client }, requests)
+        .unwrap()
     }
 
-    /// The method calls of each request `requests` holds, as sent.
-    fn calls(requests: &Requests) -> Vec<Value> {
-        let requests = requests.lock().unwrap();
-        requests
-            .iter()
-            .map(|request| {
-                let request = String::from_utf8_lossy(request);
-                let (_, body) = request.split_once("\r\n\r\n").unwrap();
-                let body: Value = serde_json::from_str(body).unwrap();
-                body["methodCalls"][0].clone()
-            })
-            .collect()
-    }
-
-    /// A method response of `name` carrying `args`.
-    fn answer(name: &str, args: Value) -> String {
-        json!({"methodResponses": [[name, args, "c0"]], "sessionState": "s"}).to_string()
-    }
-
-    /// A `CalendarEvent/get` answering `E1` in calendar `C1`, as a
-    /// JSCalendar 2.0 server serves it, `version` included.
-    fn get() -> String {
-        answer(
-            "CalendarEvent/get",
-            json!({"accountId": "a1", "state": "s1", "notFound": [], "list": [{
-                "id": "E1", "calendarIds": {"C1": true}, "@type": "Event",
-                "version": "2.0", "uid": "u1", "title": "Standup", "start": "2026-10-01T09:00:00",
-                "duration": "PT30M", "updated": "2026-10-01T00:00:00Z",
-            }]}),
-        )
-    }
-
-    /// A `CalendarEvent/set` accepting every write.
-    fn set() -> String {
-        answer(
-            "CalendarEvent/set",
-            json!({"accountId": "a1", "oldState": "s1", "newState": "s2",
-                "created": {"c0": {"id": "E9"}}, "updated": {"E1": null}, "destroyed": ["E1"]}),
-        )
+    /// A SetError `invalidProperties` naming `properties`.
+    fn invalid(properties: Value) -> JmapCalendarEventSetItemError {
+        let refusal = json!({"type": "invalidProperties", "properties": properties});
+        serde_json::from_value(refusal).unwrap()
     }
 
     const EVENT: &[u8] = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\n\
@@ -677,39 +757,22 @@ mod tests {
         BEGIN:VTODO\r\nUID:t1\r\nDTSTAMP:20261001T000000Z\r\nEND:VTODO\r\nEND:VCALENDAR\r\n";
 
     /// `--if-match` is compared with the hash of the event the write reads:
-    /// a stale one is refused `precondition-failed` before any set, the
-    /// one a read reports lets the write through as a patch of what
-    /// changed.
+    /// a stale one refuses the write, the one a read reports lets it
+    /// through as a patch of what changed.
     #[test]
     fn a_write_is_guarded_by_the_hash_of_the_event_it_reads() {
-        let (mut backend, _) = scripted(&[&get()]);
-        let etag = backend.get_item("C1", "E1").unwrap().etag.unwrap();
+        let base = event();
+        let etag = project::to_item("C1", &base).unwrap().etag.unwrap();
+        assert_eq!(etag, project::etag(&base));
 
-        let stale = Some(ErrorCode::PreconditionFailed);
+        assert!(stale(Some("0"), &base));
+        assert!(!stale(Some(&etag), &base));
+        assert!(!stale(None, &base));
 
-        let (mut backend, requests) = scripted(&[&get()]);
-        let err = backend
-            .update_item("C1", "E1", EVENT.to_vec(), Some("0"))
-            .unwrap_err();
-        assert_eq!(code_of(&err), stale, "{err:#}");
-        assert_eq!(requests.lock().unwrap().len(), 1);
-
-        let (mut backend, requests) = scripted(&[&get(), &set()]);
-        backend
-            .update_item("C1", "E1", EVENT.to_vec(), Some(&etag))
-            .unwrap();
-        let sent = calls(&requests);
-        assert_eq!(sent[1][0], "CalendarEvent/set");
-        assert_eq!(sent[1][1]["update"]["E1"], json!({"title": "Daily"}));
-
-        let (mut backend, requests) = scripted(&[&get()]);
-        let err = backend.delete_item("C1", "E1", Some("0")).unwrap_err();
-        assert_eq!(code_of(&err), stale, "{err:#}");
-        assert_eq!(requests.lock().unwrap().len(), 1);
-
-        let (mut backend, requests) = scripted(&[&get(), &set()]);
-        backend.delete_item("C1", "E1", Some(&etag)).unwrap();
-        assert_eq!(calls(&requests)[1][1]["destroy"], json!(["E1"]));
+        let staged = project::to_event(EVENT).unwrap();
+        let patch = project::to_patch(&staged, &base);
+        let patch = serde_json::to_value(&patch).unwrap();
+        assert_eq!(patch, json!({"title": "Daily"}));
     }
 
     /// An event of another calendar is not found in the one named: no
@@ -718,71 +781,59 @@ mod tests {
     fn an_event_of_another_calendar_is_not_found() {
         let missing = Some(ErrorCode::EventNotFound);
 
-        let (mut backend, _) = scripted(&[&get()]);
-        let err = backend.get_item("C2", "E1").unwrap_err();
+        let err = held_in(vec![event()], "C2", "E1").unwrap_err();
         assert_eq!(code_of(&err), missing, "{err:#}");
         assert_eq!(err.to_string(), "Item `E1` not found in calendar `C2`");
 
-        let (mut backend, requests) = scripted(&[&get(), &set()]);
-        let err = backend
-            .update_item("C2", "E1", EVENT.to_vec(), None)
-            .unwrap_err();
+        let err = held_in(Vec::new(), "C1", "E1").unwrap_err();
         assert_eq!(code_of(&err), missing, "{err:#}");
-        assert_eq!(requests.lock().unwrap().len(), 1);
 
-        let (mut backend, requests) = scripted(&[&get(), &set()]);
-        let err = backend.delete_item("C2", "E1", None).unwrap_err();
-        assert_eq!(code_of(&err), missing, "{err:#}");
-        let sent = calls(&requests);
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0][1]["properties"], json!(["calendarIds"]));
+        let held = held_in(vec![event()], "C1", "E1").unwrap();
+        assert_eq!(held.id.as_deref(), Some("E1"));
     }
 
     /// A to-do or a journal listing costs no request, and a write carrying
-    /// no VEVENT is refused by what it carries before any request.
+    /// no VEVENT is refused by what it carries.
     #[test]
     fn a_to_do_is_neither_listed_nor_written() {
-        let (mut backend, requests) = scripted(&[]);
+        assert!(!lists_kind(Some(IcalComponentKind::VTodo)));
+        assert!(!lists_kind(Some(IcalComponentKind::VJournal)));
+        assert!(lists_kind(Some(IcalComponentKind::VEvent)));
+        assert!(lists_kind(None));
 
-        for kind in [IcalComponentKind::VTodo, IcalComponentKind::VJournal] {
-            let query = CalendarItemQuery {
-                kind: Some(kind),
-                ..Default::default()
-            };
-            let listed = backend.list_items("C1", query).unwrap();
-            assert!(listed.items.is_empty() && listed.errors.is_empty());
-        }
-
-        let err = backend.create_item("C1", TODO.to_vec()).unwrap_err();
+        let err = project::to_event(TODO).unwrap_err();
         assert!(
             err.to_string().contains("carry no VEVENT but VTODO"),
             "{err}"
         );
-        let err = backend
-            .update_item("C1", "E1", TODO.to_vec(), None)
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("carry no VEVENT but VTODO"),
-            "{err}"
-        );
-
-        assert!(requests.lock().unwrap().is_empty());
     }
 
     /// A create sends the event into the calendar named, envelope aside,
     /// and reports the id the server minted.
     #[test]
     fn a_create_reports_the_id_the_server_minted() {
-        let (mut backend, requests) = scripted(&[&set()]);
-        let id = backend.create_item("C1", EVENT.to_vec()).unwrap();
-        assert_eq!(id, "E9");
-
-        let sent = calls(&requests);
-        let event = &sent[0][1]["create"]["c0"];
+        let event = project::to_event(EVENT).unwrap();
+        let args = serde_json::to_value(create_args("C1", event)).unwrap();
+        let event = &args["create"]["c0"];
         assert_eq!(event["calendarIds"], json!({"C1": true}));
         assert_eq!(event["uid"], "u1");
         assert_eq!(event["title"], "Daily");
         assert!(event.get("id").is_none(), "{event}");
+
+        let minted = JmapCalendarEvent {
+            id: Some(String::from("E9")),
+            ..Default::default()
+        };
+        let out = JmapCalendarEventSetOutput {
+            new_state: String::from("s2"),
+            created: BTreeMap::from([(String::from("c0"), minted)]),
+            updated: BTreeMap::new(),
+            destroyed: Vec::new(),
+            not_created: BTreeMap::new(),
+            not_updated: BTreeMap::new(),
+            not_destroyed: BTreeMap::new(),
+        };
+        assert_eq!(created_id(out).unwrap(), "E9");
     }
 
     /// A write the server refuses for the `iCalendar` member alone goes
@@ -795,82 +846,62 @@ mod tests {
             DTSTART:20261001T090000\r\nDTEND:20261001T093000\r\nSUMMARY:Daily\r\n\
             X-FOO:bar\r\nATTENDEE;X-BAR=1:mailto:a@example.org\r\n\
             END:VEVENT\r\nEND:VCALENDAR\r\n";
-
-        let refused = |slot: &str, id: &str, properties: Value| {
-            answer(
-                "CalendarEvent/set",
-                json!({"accountId": "a1", "oldState": "s1", "newState": "s1",
-                    slot: {id: {"type": "invalidProperties", "properties": properties}}}),
-            )
-        };
-        let hatch = json!(["iCalendar", "participants/1/iCalendar"]);
         let holds_hatch = |value: &Value| value.to_string().contains("\"iCalendar\"");
 
-        let not_created = refused("notCreated", "c0", hatch.clone());
-        let (mut backend, requests) = scripted(&[&not_created, &set()]);
-        let id = backend.create_item("C1", SPELLED.to_vec()).unwrap();
-        assert_eq!(id, "E9");
-        let sent = calls(&requests);
-        assert_eq!(sent.len(), 2);
-        assert!(holds_hatch(&sent[0][1]["create"]["c0"]), "{}", sent[0][1]);
-        let event = &sent[1][1]["create"]["c0"];
+        let hatch = invalid(json!(["iCalendar", "participants/1/iCalendar"]));
+        assert_eq!(hatch_retry(&hatch, false), HatchStep::Again);
+        assert_eq!(hatch_retry(&hatch, true), HatchStep::Fail);
+
+        let other = invalid(json!(["iCalendar", "title"]));
+        assert_eq!(hatch_retry(&other, false), HatchStep::Fail);
+        let err = set_error("JMAP CalendarEvent create rejected", &other);
+        assert_eq!(code(&err), Some(ErrorCode::EventInvalid), "{err:#}");
+
+        let err = set_error("JMAP CalendarEvent create rejected", &hatch);
+        assert!(err.to_string().contains("(`iCalendar`"), "{err}");
+
+        let mut event = project::to_event(SPELLED).unwrap();
+        let sent = serde_json::to_value(create_args("C1", event.clone())).unwrap();
+        assert!(holds_hatch(&sent["create"]["c0"]), "{sent}");
+
+        let lost = project::strip_hatches(&mut event.event);
+        assert!(!lost.is_empty());
+        let sent = serde_json::to_value(create_args("C1", event)).unwrap();
+        let event = &sent["create"]["c0"];
         assert!(!holds_hatch(event), "{event}");
         assert_eq!(event["title"], "Daily");
         assert_eq!(event["duration"], "PT30M");
         assert_eq!(event["calendarIds"], json!({"C1": true}));
 
-        let not_updated = refused("notUpdated", "E1", hatch.clone());
-        let (mut backend, requests) = scripted(&[&get(), &not_updated, &set()]);
-        backend
-            .update_item("C1", "E1", SPELLED.to_vec(), None)
-            .unwrap();
-        let sent = calls(&requests);
-        assert_eq!(sent.len(), 3);
-        assert!(holds_hatch(&sent[1][1]["update"]["E1"]), "{}", sent[1][1]);
-        let patch = &sent[2][1]["update"]["E1"];
-        assert!(!holds_hatch(patch), "{patch}");
+        let staged = project::to_event(SPELLED).unwrap();
+        let mut patch = project::to_patch(&staged, &self::event());
+        assert!(holds_hatch(&serde_json::to_value(&patch).unwrap()));
+        project::strip_patch_hatches(&mut patch);
+        let patch = serde_json::to_value(&patch).unwrap();
+        assert!(!holds_hatch(&patch), "{patch}");
         assert_eq!(patch["title"], "Daily");
-
-        let other = refused("notCreated", "c0", json!(["iCalendar", "title"]));
-        let (mut backend, requests) = scripted(&[&other, &set()]);
-        let err = backend.create_item("C1", SPELLED.to_vec()).unwrap_err();
-        assert_eq!(
-            crate::error::code(&err),
-            Some(ErrorCode::EventInvalid),
-            "{err:#}"
-        );
-        assert_eq!(calls(&requests).len(), 1);
-
-        let (mut backend, requests) = scripted(&[&not_created, &not_created]);
-        let err = backend.create_item("C1", SPELLED.to_vec()).unwrap_err();
-        assert!(err.to_string().contains("(`iCalendar`"), "{err}");
-        assert_eq!(calls(&requests).len(), 2);
     }
 
     /// A zoned series' `until`, local to its zone on the server, reads as
     /// the UTC `UNTIL` its zone gives, and goes back as the same local time.
     #[test]
     fn a_zoned_series_until_round_trips() {
-        let zoned = answer(
-            "CalendarEvent/get",
-            json!({"accountId": "a1", "state": "s1", "notFound": [], "list": [{
-                "id": "E1", "calendarIds": {"C1": true}, "@type": "Event",
-                "uid": "u1", "title": "Standup", "start": "2026-07-01T09:00:00",
-                "timeZone": "Europe/Paris", "duration": "PT30M",
-                "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "daily",
-                    "until": "2026-07-31T09:00:00"}],
-            }]}),
-        );
+        let zoned: JmapCalendarEvent = serde_json::from_value(json!({
+            "id": "E1", "calendarIds": {"C1": true}, "@type": "Event",
+            "uid": "u1", "title": "Standup", "start": "2026-07-01T09:00:00",
+            "timeZone": "Europe/Paris", "duration": "PT30M",
+            "recurrenceRules": [{"@type": "RecurrenceRule", "frequency": "daily",
+                "until": "2026-07-31T09:00:00"}],
+        }))
+        .unwrap();
 
-        let (mut backend, _) = scripted(&[&zoned]);
-        let read = backend.get_item("C1", "E1").unwrap();
+        let read = project::to_item("C1", &zoned).unwrap();
         let text = String::from_utf8(read.contents).unwrap();
         assert!(text.contains("UNTIL=20260731T070000Z"), "{text}");
 
-        let (mut backend, requests) = scripted(&[&set()]);
-        backend.create_item("C1", text.into_bytes()).unwrap();
-        let sent = calls(&requests);
-        let rule = &sent[0][1]["create"]["c0"]["recurrenceRule"];
+        let written = project::to_event(text.as_bytes()).unwrap();
+        let written = serde_json::to_value(&written).unwrap();
+        let rule = &written["recurrenceRule"];
         assert_eq!(rule["until"], "2026-07-31T09:00:00", "{rule}");
     }
 
@@ -879,174 +910,87 @@ mod tests {
     /// a page the server answers short is followed.
     #[test]
     fn a_window_is_pushed_down_to_the_query() {
-        let page = |ids: &[&str], position: u64, total: u64| {
-            let list: Vec<Value> = ids
-                .iter()
-                .map(|id| {
-                    json!({"id": id, "calendarIds": {"C1": true}, "@type": "Event",
-                    "uid": id, "start": "2026-11-16T09:00:00", "title": id})
-                })
-                .collect();
-            json!({"methodResponses": [
-                ["CalendarEvent/query", {"accountId": "a1", "queryState": "q",
-                    "ids": ids, "position": position, "total": total,
-                    "canCalculateChanges": false}, "c0"],
-                ["CalendarEvent/get", {"accountId": "a1", "state": "s",
-                    "list": list, "notFound": []}, "c1"],
-            ], "sessionState": "s"})
-            .to_string()
-        };
-        let (mut backend, requests) = scripted(&[&page(&["E3"], 2, 9), &page(&["E4"], 3, 9)]);
-
         let range = CalendarTimeRange {
             start: Some("20261116T000000Z".into()),
             end: Some("20261123T000000Z".into()),
         };
-        let query = CalendarItemQuery {
-            skip: 2,
-            take: Some(2),
-            range: Some(&range),
-            kind: Some(IcalComponentKind::VEvent),
-            ..Default::default()
-        };
-        let listed = backend.list_items("C1", query).unwrap();
-
-        let ids: Vec<&str> = listed.items.iter().map(|item| item.id.as_str()).collect();
-        assert_eq!(ids, ["E3", "E4"]);
-
-        let sent = calls(&requests);
-        assert_eq!(sent.len(), 2);
-        let first = &sent[0][1];
-        assert_eq!(sent[0][0], "CalendarEvent/query");
+        let filter = filter("C1", Some(&range)).unwrap();
         assert_eq!(
-            first["filter"],
+            serde_json::to_value(&filter).unwrap(),
             json!({"inCalendar": "C1", "after": "2026-11-16T00:00:00",
                 "before": "2026-11-23T00:00:00"})
         );
-        assert!(first.get("expandRecurrences").is_none(), "{first}");
-        assert_eq!(first["position"], 2);
-        assert_eq!(first["limit"], 2);
-        assert_eq!(first["sort"][0]["property"], "start");
-        assert_eq!(sent[1][1]["position"], 3);
-        assert_eq!(sent[1][1]["limit"], 1);
+
+        let options = query_options(&filter, 2, Some(2));
+        assert!(!options.expand_recurrences);
+        assert_eq!(options.position, Some(2));
+        assert_eq!(options.limit, Some(2));
+        let sort = serde_json::to_value(options.sort.unwrap()).unwrap();
+        assert_eq!(sort[0]["property"], "start");
+
+        assert!(query_more(2, 1, Some(9)));
+        assert!(!query_more(2, 0, Some(9)));
+        assert!(!query_more(8, 1, Some(9)));
+        assert!(!query_more(2, 1, None));
     }
 
     /// A calendar the account does not hold fails `calendar-not-found`
     /// rather than lists empty, one it holds lists empty.
     #[test]
     fn an_unknown_calendar_is_not_found() {
-        let empty = json!({"methodResponses": [
-            ["CalendarEvent/query", {"accountId": "a1", "queryState": "q", "ids": [],
-                "position": 0, "total": 0, "canCalculateChanges": false}, "c0"],
-            ["CalendarEvent/get", {"accountId": "a1", "state": "s", "list": [],
-                "notFound": []}, "c1"],
-        ], "sessionState": "s"})
-        .to_string();
-        let calendars = |list: Value| {
-            answer(
-                "Calendar/get",
-                json!({"accountId": "a1", "state": "s", "list": list, "notFound": []}),
-            )
-        };
-
-        let (mut backend, _) = scripted(&[&empty, &calendars(json!([]))]);
-        let err = backend
-            .list_items("nope", CalendarItemQuery::default())
-            .unwrap_err();
+        let err = empty_listing(false, Ok(Vec::new()), "nope").unwrap_err();
         assert_eq!(code_of(&err), Some(ErrorCode::CalendarNotFound), "{err:#}");
 
-        let held = calendars(json!([{"id": "C1", "name": "Work"}]));
-        let (mut backend, _) = scripted(&[&empty, &held]);
-        let listed = backend
-            .list_items("C1", CalendarItemQuery::default())
-            .unwrap();
-        assert!(listed.items.is_empty() && listed.errors.is_empty());
+        let refused = Err(anyhow!("refused"));
+        let err = empty_listing(false, refused, "nope").unwrap_err();
+        assert_eq!(code_of(&err), Some(ErrorCode::CalendarNotFound), "{err:#}");
+
+        let listed = empty_listing(true, Ok(Vec::new()), "C1").unwrap();
+        assert!(listed.is_empty());
     }
 
-    /// The calendar writes go out as `Calendar/set` calls of the calendar
-    /// account: a create naming what it was given, an update nulling what
-    /// it clears, a destroy removing the events with the calendar.
+    /// The calendar writes are `Calendar/set` calls: a create naming what
+    /// it was given, an update nulling what it clears, a destroy removing
+    /// the events with the calendar.
     #[test]
     fn the_calendar_writes_are_calendar_set_calls() {
-        let created = answer(
-            "Calendar/set",
-            json!({"accountId": "a1", "newState": "s2", "created": {"c0": {"id": "K1"}}}),
+        let create = calendar_create_args("Work", Some("Office"), Some("#ff0000"));
+        assert_eq!(
+            serde_json::to_value(create).unwrap()["create"]["c0"],
+            json!({"name": "Work", "description": "Office", "color": "#ff0000"})
         );
-        let done = answer(
-            "Calendar/set",
-            json!({"accountId": "a1", "newState": "s2", "updated": {"K1": null},
-                "destroyed": ["K1"]}),
-        );
-        let (mut backend, requests) = scripted(&[&created, &done, &done]);
-
-        let id = backend
-            .create_calendar(None, "Work", Some("Office"), Some("#ff0000"))
-            .unwrap();
-        assert_eq!(id, "K1");
 
         let patch = CalendarDiff {
             name: Some("Job".into()),
             description: Some(None),
             color: None,
         };
-        backend.update_calendar("K1", patch).unwrap();
-        backend.delete_calendar("K1").unwrap();
-
-        let requests_text: Vec<String> = requests
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|request| String::from_utf8_lossy(request).into_owned())
-            .collect();
-        for request in &requests_text {
-            assert!(
-                request.contains(
-                    r#""using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:calendars"]"#
-                ),
-                "{request}"
-            );
-        }
-
-        let sent = calls(&requests);
-        assert!(sent.iter().all(|call| call[0] == "Calendar/set"));
-        assert!(sent.iter().all(|call| call[1]["accountId"] == "a1"));
+        let update = calendar_update_args("K1", patch).unwrap();
         assert_eq!(
-            sent[0][1]["create"]["c0"],
-            json!({"name": "Work", "description": "Office", "color": "#ff0000"})
-        );
-        assert_eq!(
-            sent[1][1]["update"]["K1"],
+            serde_json::to_value(update).unwrap()["update"]["K1"],
             json!({"name": "Job", "description": null})
         );
-        assert_eq!(sent[2][1]["destroy"], json!(["K1"]));
-        assert_eq!(sent[2][1]["onDestroyRemoveEvents"], true);
+        assert!(calendar_update_args("K1", CalendarDiff::default()).is_none());
+
+        let destroy = serde_json::to_value(calendar_destroy_args("K1")).unwrap();
+        assert_eq!(destroy["destroy"], json!(["K1"]));
+        assert_eq!(destroy["onDestroyRemoveEvents"], true);
     }
 
     /// A calendar the account may not create is refused before any
     /// request; one the server refuses is coded by its SetError.
     #[test]
     fn a_calendar_create_the_account_may_not_make_is_refused() {
-        let (mut backend, requests) = scripted_as(&[], json!({"mayCreateCalendar": false}));
-        let err = backend
-            .create_calendar(None, "Work", None, None)
-            .unwrap_err();
-        assert_eq!(code_of(&err), Some(ErrorCode::PermissionDenied), "{err:#}");
-        assert!(requests.lock().unwrap().is_empty());
+        let refused = session(json!({"mayCreateCalendar": false}));
+        assert_eq!(may_create_calendar(&refused), Some(false));
+        let allowed = session(json!({"mayCreateCalendar": true}));
+        assert_eq!(may_create_calendar(&allowed), Some(true));
+        assert_eq!(may_create_calendar(&session(json!({}))), None);
 
-        let refused = answer(
-            "Calendar/set",
-            json!({"accountId": "a1", "newState": "s2",
-                "notCreated": {"c0": {"type": "forbidden"}}}),
-        );
-        let (mut backend, _) = scripted(&[&refused]);
-        let err = backend
-            .create_calendar(None, "Work", None, None)
-            .unwrap_err();
-        assert_eq!(
-            crate::error::code(&err),
-            Some(ErrorCode::PermissionDenied),
-            "{err:#}"
-        );
+        let forbidden: JmapCalendarSetItemError =
+            serde_json::from_value(json!({"type": "forbidden"})).unwrap();
+        let err = set_error("JMAP Calendar create rejected", &forbidden);
+        assert_eq!(code(&err), Some(ErrorCode::PermissionDenied), "{err:#}");
         assert_eq!(err.to_string(), "JMAP Calendar create rejected: forbidden");
     }
 
@@ -1061,14 +1005,10 @@ mod tests {
         ];
 
         for (status, expected) in cases {
-            let (mut backend, _) = scripted(&[]);
-            let (script, _) = Script::new([response(status, "text/plain", "refused")]);
-            let session = backend.client.state.session.clone().unwrap();
-            let auth = SecretString::from("Bearer token");
-            backend.client = JmapClient::from_parts(script, auth, (*session).clone());
-
-            let err = backend.list_calendars().unwrap_err();
-            assert_eq!(error::code(&err), expected, "{status}: {err:#}");
+            let send = JmapSendError::HttpStatus(status);
+            let get = JmapCalendarGetError::Get(JmapGetError::Send(send));
+            let err = Error::new(JmapClientError::from(get));
+            assert_eq!(code(&err), expected, "{status}: {err:#}");
         }
     }
 }

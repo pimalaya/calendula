@@ -55,7 +55,7 @@ impl CalendarDeleteCommand {
 mod tests {
     use clap::{CommandFactory, Parser, error::ErrorKind};
 
-    use super::CalendarDeleteCommand;
+    use crate::shared::calendar::delete::CalendarDeleteCommand;
 
     fn parse(args: &[&str]) -> Result<Option<String>, ErrorKind> {
         CalendarDeleteCommand::try_parse_from([&["delete"], args].concat())

@@ -16,6 +16,8 @@
 //! is the BLAKE3 digest of the event's JSON, the same from one build to
 //! the next, which `--if-match` is compared with before a write.
 
+use std::mem;
+
 use anyhow::{Context, Result, anyhow, bail};
 use ical::{param::IcalParam, tree::cst::IcalCst};
 use io_jmap::calendars::calendar_event::{
@@ -170,7 +172,7 @@ pub fn strip_hatches(members: &mut Map<String, Value>) -> Vec<String> {
 
 /// [`strip_hatches`] over a `CalendarEvent/set` patch.
 pub fn strip_patch_hatches(patch: &mut JmapCalendarEventPatch) -> Vec<String> {
-    let mut members: Map<String, Value> = std::mem::take(&mut patch.0).into_iter().collect();
+    let mut members: Map<String, Value> = mem::take(&mut patch.0).into_iter().collect();
     let lost = strip_hatches(&mut members);
     patch.0 = members.into_iter().collect();
     lost
@@ -242,7 +244,7 @@ fn strip(event: &mut Map<String, Value>) {
 mod tests {
     use serde_json::json;
 
-    use super::*;
+    use crate::jmap::project::*;
 
     /// A zoned weekly series with one occurrence moved, as a JMAP server
     /// answers it, envelope and JSCalendar 2.0 `version` included.

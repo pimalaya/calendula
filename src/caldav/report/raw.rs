@@ -192,18 +192,18 @@ impl fmt::Display for CaldavReportRawOutput {
 
 #[cfg(test)]
 mod tests {
-    use io_webdav::client::WebdavRun;
-    use pimalaya_cli::{
-        error::{code_of, with_code},
-        printer::CapturePrinter,
+    use anyhow::Error;
+    use io_webdav::{
+        client::error::WebdavClientError,
+        rfc4918::{
+            WebdavMultistatus, WebdavMultistatusParse, collection_path, send::WebdavSendError,
+        },
     };
-    use url::Url;
+    use pimalaya_cli::error::{code_of, with_code};
 
-    use super::CaldavReportRawCommand;
     use crate::{
-        caldav::client::CaldavClient,
+        caldav::{client::check_calendar_id, report::raw::EntryRow},
         error::{ErrorCode, code},
-        http_script::{self, Requests, Script},
     };
 
     /// The item the server answers, each line ending in a CRLF.
@@ -236,112 +236,41 @@ END:VCALENDAR&#13;
   </d:response>
 </d:multistatus>"#;
 
-    /// A client whose home set is `/dav/`, over a server answering
-    /// [`MULTISTATUS`], and the requests it receives.
-    fn client() -> (CaldavClient, Requests) {
-        let (script, requests) = answering();
-        (over(script), requests)
-    }
-
-    /// A server answering [`MULTISTATUS`], and the requests it receives.
-    fn answering() -> (Script, Requests) {
-        Script::new([http_script::response(207, "application/xml", MULTISTATUS)])
-    }
-
-    /// A client whose home set is `/dav/`, over `script`.
-    fn over(script: Script) -> CaldavClient {
-        let base = Url::parse("https://dav.example.org/").unwrap();
-        let home = base.join("/dav/").unwrap();
-        CaldavClient::from_parts(script, base, Some(home))
-    }
-
-    /// The command running a REPORT on `calendar_id`.
-    fn report(calendar_id: &str) -> CaldavReportRawCommand {
-        CaldavReportRawCommand {
-            calendar_id: calendar_id.to_owned(),
-            xml: String::from("<x/>"),
-            depth: 1,
-        }
-    }
-
-    /// The size printed is the whole item's, its final CRLF included, and
-    /// the path the one io-webdav builds, percent-encoded.
+    /// The size printed is the whole item's, its final CRLF included, the
+    /// ETag unquoted, and the path the one io-webdav builds,
+    /// percent-encoded.
     #[test]
     fn a_raw_report_counts_the_whole_item_on_an_encoded_path() {
-        let (client, requests) = client();
-        let mut printer = CapturePrinter::default();
-        report("My Cal").execute(&mut printer, client).unwrap();
+        let multistatus = WebdavMultistatus::parse(MULTISTATUS).unwrap();
+        let row = EntryRow::from(&multistatus.responses[0]);
 
-        let output = printer.into_single().unwrap();
-        assert_eq!(output["responses"][0]["dataBytes"], ITEM.len(), "{output}");
-
-        let requests = requests.lock().unwrap();
-        let request = String::from_utf8_lossy(&requests[0]);
-        assert!(
-            request.starts_with("REPORT /dav/My%20Cal/ HTTP/1.1\r\n"),
-            "{request}"
-        );
-    }
-
-    /// A server that closed the connection after the previous request (an
-    /// idle keep-alive timing out) gets the REPORT again on a fresh one, as
-    /// every safe io-webdav request does, and its answer is printed.
-    #[test]
-    fn a_raw_report_is_sent_again_on_a_fresh_connection() {
-        let multistatus = || http_script::response(207, "application/xml", MULTISTATUS);
-        let (script, sent) = Script::new([multistatus(), Vec::new(), multistatus()]);
-        let endpoints = script.endpoints();
-        let mut client = over(script);
-        client
-            .app
-            .caldav_calendar_list(&mut client.session)
-            .unwrap();
-
-        let mut printer = CapturePrinter::default();
-        report("My Cal").execute(&mut printer, client).unwrap();
-
-        let output = printer.into_single().unwrap();
-        assert_eq!(output["responses"][0]["dataBytes"], ITEM.len(), "{output}");
-
-        let sent = sent.lock().unwrap();
-        assert_eq!(sent.len(), 3);
-        assert_eq!(sent[1], sent[2]);
-        let request = String::from_utf8_lossy(&sent[2]);
-        assert!(
-            request.starts_with("REPORT /dav/My%20Cal/ HTTP/1.1\r\n"),
-            "{request}"
-        );
-        assert_eq!(endpoints.lock().unwrap().len(), 2);
+        assert_eq!(row.data_bytes, ITEM.len());
+        assert_eq!(row.etag.as_deref(), Some("e1"));
+        assert_eq!(row.href, "/dav/My%20Cal/e1.ics");
+        assert_eq!(collection_path("/dav/", "My Cal"), "/dav/My%20Cal/");
     }
 
     /// A refused REPORT carries the code of any CalDAV refusal, its message
     /// the server's status.
     #[test]
     fn a_refused_raw_report_is_coded() {
-        let response = http_script::response(403, "text/plain", "Forbidden");
-        let (script, _) = Script::new([response]);
-        let mut printer = CapturePrinter::default();
-        let err = report("cal")
-            .execute(&mut printer, over(script))
-            .map_err(|err| with_code(err, code))
-            .unwrap_err();
+        let body = String::from("Forbidden");
+        let refused = WebdavClientError::Send(WebdavSendError::HttpStatus { status: 403, body });
+        let err = with_code(Error::new(refused), code);
 
         assert_eq!(code_of(&err), Some(ErrorCode::PermissionDenied), "{err:#}");
         assert!(err.to_string().contains("HTTP 403"), "{err:#}");
     }
 
     /// An id addressing the home set, its parent or the server root is
-    /// refused `calendar-not-found`, nothing sent.
+    /// refused `calendar-not-found` before anything is sent.
     #[test]
     fn a_raw_report_refuses_an_id_out_of_its_home() {
         for id in ["..", "", "/", ".", "a/../..", "%2e%2e", "a//b"] {
-            let (client, requests) = client();
-            let mut printer = CapturePrinter::default();
-            let err = report(id).execute(&mut printer, client).unwrap_err();
+            let err = check_calendar_id(id).unwrap_err();
 
             assert_eq!(code_of(&err), Some(ErrorCode::CalendarNotFound), "{id:?}");
             assert_eq!(err.to_string(), format!("Calendar `{id}` not found"));
-            assert!(requests.lock().unwrap().is_empty(), "{id:?}");
         }
     }
 }

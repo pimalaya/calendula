@@ -16,9 +16,25 @@
 //! [`JsonSchemaCommand`]: pimalaya_cli::clap::commands::json_schema::JsonSchemaCommand
 
 use pimalaya_cli::{
-    clap::commands::json_schema::JsonSchemaRegistry, error::ErrorReport, output::SavedOutput,
+    account::{AccountCheckOutput, AccountListOutput},
+    capability::AccountCapabilityOutput,
+    clap::commands::json_schema::JsonSchemaRegistry,
+    error::ErrorReport,
+    output::SavedOutput,
 };
 use schemars::JsonSchema;
+
+use crate::{
+    error::{ErrorCode, ItemError},
+    shared::{
+        calendar::{create::CalendarCreateOutput, list::CalendarListOutput},
+        event::{
+            agenda::EventAgendaOutput, build::EventBuildOutput, create::EventCreateOutput,
+            list::EventListOutput, read::EventReadOutput, update::EventUpdateOutput,
+        },
+        receipt::WriteReceipt,
+    },
+};
 
 #[cfg(any(
     feature = "caldav",
@@ -27,9 +43,58 @@ use schemars::JsonSchema;
     feature = "vdir"
 ))]
 use crate::shared::receipt::IdReceipt;
+
+#[cfg(any(feature = "caldav", feature = "gcal", feature = "msgraph"))]
+use crate::shared::refusal::Refusable;
+
+#[cfg(feature = "pimdir")]
 use crate::{
-    error::{ErrorCode, ItemError},
-    shared::receipt::WriteReceipt,
+    pimdir::{
+        count::PimdirCountOutput,
+        intent::PimdirIntentOutput,
+        queue::{
+            cancel::PimdirQueueCancelOutput, list::PimdirQueueListOutput,
+            show::PimdirQueueShowOutput,
+        },
+        search::PimdirSearchOutput,
+        status::PimdirStatusOutput,
+    },
+    shared::event::search::EventSearchOutput,
+};
+
+#[cfg(feature = "caldav")]
+use crate::caldav::{
+    discover::CaldavDiscoverOutput,
+    get::CaldavGetOutput,
+    propfind::CaldavPropfindOutput,
+    put::CaldavPutOutput,
+    report::{
+        entries::CaldavItemEntriesOutput, raw::CaldavReportRawOutput, sync::CaldavReportSyncOutput,
+    },
+};
+
+#[cfg(feature = "msgraph")]
+use crate::msgraph::{
+    calendars::render::{MsgraphCalendarOutput, MsgraphCalendarsOutput},
+    events::{
+        delta::MsgraphEventDeltaOutput,
+        render::{MsgraphEventOutput, MsgraphEventsOutput},
+    },
+};
+
+#[cfg(any(feature = "msgraph", feature = "gcal"))]
+use crate::shared::raw_json::{RawJsonOutput, RawRead};
+
+#[cfg(feature = "gcal")]
+use crate::gcal::{
+    acl::list::GcalAclListOutput, calendars::GcalCalendarListOutput,
+    events::instances::GcalInstancesOutput, settings::GcalSettingsOutput,
+};
+
+#[cfg(feature = "vdir")]
+use crate::vdir::{
+    item::{add::VdirItemAddOutput, get::VdirItemGetOutput, list::VdirItemListOutput},
+    list::VdirCollectionListOutput,
 };
 
 /// Builds the command-to-schema registry consumed by `json-schema <DIR>`.
@@ -49,63 +114,30 @@ pub fn registry() -> JsonSchemaRegistry {
     #[cfg(any(feature = "caldav", feature = "gcal", feature = "msgraph"))]
     macro_rules! refusable {
         ($key:expr, $ty:ty) => {
-            registry.insert::<crate::shared::refusal::Refusable<$ty>>($key);
+            registry.insert::<Refusable<$ty>>($key);
         };
     }
 
-    insert!(
-        "calendula-account-list",
-        pimalaya_cli::account::AccountListOutput
-    );
-    insert!(
-        "calendula-account-check",
-        pimalaya_cli::account::AccountCheckOutput<ErrorCode>
-    );
-    insert!(
-        "calendula-account-capability",
-        pimalaya_cli::capability::AccountCapabilityOutput
-    );
+    insert!("calendula-account-list", AccountListOutput);
+    insert!("calendula-account-check", AccountCheckOutput<ErrorCode>);
+    insert!("calendula-account-capability", AccountCapabilityOutput);
 
-    insert!(
-        "calendula-calendar-list",
-        crate::shared::calendar::list::CalendarListOutput
-    );
-    insert!(
-        "calendula-event-agenda",
-        crate::shared::event::agenda::EventAgendaOutput
-    );
-    insert!(
-        "calendula-event-list",
-        crate::shared::event::list::EventListOutput
-    );
-    insert!(
-        "calendula-event-read",
-        crate::shared::event::read::EventReadOutput
-    );
+    insert!("calendula-calendar-list", CalendarListOutput);
+    insert!("calendula-event-agenda", EventAgendaOutput);
+    insert!("calendula-event-list", EventListOutput);
+    insert!("calendula-event-read", EventReadOutput);
     #[cfg(feature = "pimdir")]
-    insert!(
-        "calendula-event-search",
-        crate::shared::event::search::EventSearchOutput
-    );
+    insert!("calendula-event-search", EventSearchOutput);
 
     // NOTE: a build prints the item, or under `-o` the file written.
     insert!(
         "calendula-event-build",
-        OneOf<crate::shared::event::build::EventBuildOutput, SavedOutput>
+        OneOf<EventBuildOutput, SavedOutput>
     );
-    insert!(
-        "calendula-event-add",
-        crate::shared::event::create::EventCreateOutput
-    );
-    insert!(
-        "calendula-event-update",
-        crate::shared::event::update::EventUpdateOutput
-    );
+    insert!("calendula-event-add", EventCreateOutput);
+    insert!("calendula-event-update", EventUpdateOutput);
 
-    insert!(
-        "calendula-calendar-create",
-        crate::shared::calendar::create::CalendarCreateOutput
-    );
+    insert!("calendula-calendar-create", CalendarCreateOutput);
 
     for key in [
         "calendula-calendar-update",
@@ -117,14 +149,8 @@ pub fn registry() -> JsonSchemaRegistry {
 
     #[cfg(feature = "caldav")]
     {
-        refusable!(
-            "calendula-caldav-discover",
-            crate::caldav::discover::CaldavDiscoverOutput
-        );
-        refusable!(
-            "calendula-caldav-propfind",
-            crate::caldav::propfind::CaldavPropfindOutput
-        );
+        refusable!("calendula-caldav-discover", CaldavDiscoverOutput);
+        refusable!("calendula-caldav-propfind", CaldavPropfindOutput);
         refusable!("calendula-caldav-proppatch", IdReceipt);
         refusable!("calendula-caldav-mkcalendar", IdReceipt);
         refusable!("calendula-caldav-rmcol", IdReceipt);
@@ -132,74 +158,44 @@ pub fn registry() -> JsonSchemaRegistry {
             "calendula-caldav-report-query",
             "calendula-caldav-report-multiget",
         ] {
-            refusable!(key, crate::caldav::report::entries::CaldavItemEntriesOutput);
+            refusable!(key, CaldavItemEntriesOutput);
         }
-        refusable!(
-            "calendula-caldav-report-sync",
-            crate::caldav::report::sync::CaldavReportSyncOutput
-        );
-        refusable!(
-            "calendula-caldav-report-raw",
-            crate::caldav::report::raw::CaldavReportRawOutput
-        );
-        refusable!("calendula-caldav-get", crate::caldav::get::CaldavGetOutput);
-        refusable!("calendula-caldav-put", crate::caldav::put::CaldavPutOutput);
+        refusable!("calendula-caldav-report-sync", CaldavReportSyncOutput);
+        refusable!("calendula-caldav-report-raw", CaldavReportRawOutput);
+        refusable!("calendula-caldav-get", CaldavGetOutput);
+        refusable!("calendula-caldav-put", CaldavPutOutput);
         refusable!("calendula-caldav-delete", IdReceipt);
     }
 
     #[cfg(feature = "msgraph")]
     {
-        refusable!(
-            "calendula-msgraph-calendars-list",
-            crate::msgraph::calendars::render::MsgraphCalendarsOutput
-        );
+        refusable!("calendula-msgraph-calendars-list", MsgraphCalendarsOutput);
         for key in [
             "calendula-msgraph-calendars-get",
             "calendula-msgraph-calendars-create",
             "calendula-msgraph-calendars-rename",
         ] {
-            refusable!(
-                key,
-                crate::msgraph::calendars::render::MsgraphCalendarOutput
-            );
+            refusable!(key, MsgraphCalendarOutput);
         }
         refusable!("calendula-msgraph-calendars-delete", IdReceipt);
-        refusable!(
-            "calendula-msgraph-events-list",
-            crate::msgraph::events::render::MsgraphEventsOutput
-        );
+        refusable!("calendula-msgraph-events-list", MsgraphEventsOutput);
         for key in [
             "calendula-msgraph-events-get",
             "calendula-msgraph-events-create",
             "calendula-msgraph-events-update",
         ] {
-            refusable!(key, crate::msgraph::events::render::MsgraphEventOutput);
+            refusable!(key, MsgraphEventOutput);
         }
         refusable!("calendula-msgraph-events-delete", IdReceipt);
-        refusable!(
-            "calendula-msgraph-events-delta",
-            crate::msgraph::events::delta::MsgraphEventDeltaOutput
-        );
-        refusable!(
-            "calendula-msgraph-profile-get",
-            crate::shared::raw_json::RawRead
-        );
-        refusable!(
-            "calendula-msgraph-request",
-            crate::shared::raw_json::RawJsonOutput
-        );
+        refusable!("calendula-msgraph-events-delta", MsgraphEventDeltaOutput);
+        refusable!("calendula-msgraph-profile-get", RawRead);
+        refusable!("calendula-msgraph-request", RawJsonOutput);
     }
 
     #[cfg(feature = "gcal")]
     {
-        refusable!(
-            "calendula-gcal-calendars",
-            crate::gcal::calendars::GcalCalendarListOutput
-        );
-        refusable!(
-            "calendula-gcal-acl-list",
-            crate::gcal::acl::list::GcalAclListOutput
-        );
+        refusable!("calendula-gcal-calendars", GcalCalendarListOutput);
+        refusable!("calendula-gcal-acl-list", GcalAclListOutput);
         refusable!("calendula-gcal-acl-create", IdReceipt);
         refusable!("calendula-gcal-acl-update", IdReceipt);
         refusable!("calendula-gcal-acl-delete", IdReceipt);
@@ -212,86 +208,44 @@ pub fn registry() -> JsonSchemaRegistry {
         ] {
             refusable!(key, IdReceipt);
         }
-        refusable!("calendula-gcal-free-busy", crate::shared::raw_json::RawRead);
+        refusable!("calendula-gcal-free-busy", RawRead);
         for key in [
             "calendula-gcal-events-instances",
             "calendula-gcal-instances",
         ] {
-            refusable!(key, crate::gcal::events::instances::GcalInstancesOutput);
+            refusable!(key, GcalInstancesOutput);
         }
-        refusable!("calendula-gcal-colors", crate::shared::raw_json::RawRead);
-        refusable!(
-            "calendula-gcal-settings",
-            crate::gcal::settings::GcalSettingsOutput
-        );
-        refusable!(
-            "calendula-gcal-request",
-            crate::shared::raw_json::RawJsonOutput
-        );
+        refusable!("calendula-gcal-colors", RawRead);
+        refusable!("calendula-gcal-settings", GcalSettingsOutput);
+        refusable!("calendula-gcal-request", RawJsonOutput);
     }
 
     #[cfg(feature = "pimdir")]
-    insert!(
-        "calendula-pimdir-status",
-        crate::pimdir::status::PimdirStatusOutput
-    );
+    insert!("calendula-pimdir-status", PimdirStatusOutput);
     #[cfg(feature = "pimdir")]
     {
-        insert!(
-            "calendula-pimdir-queue-list",
-            crate::pimdir::queue::list::PimdirQueueListOutput
-        );
-        insert!(
-            "calendula-pimdir-queue-show",
-            crate::pimdir::queue::show::PimdirQueueShowOutput
-        );
-        insert!(
-            "calendula-pimdir-queue-cancel",
-            crate::pimdir::queue::cancel::PimdirQueueCancelOutput
-        );
+        insert!("calendula-pimdir-queue-list", PimdirQueueListOutput);
+        insert!("calendula-pimdir-queue-show", PimdirQueueShowOutput);
+        insert!("calendula-pimdir-queue-cancel", PimdirQueueCancelOutput);
     }
     #[cfg(feature = "pimdir")]
-    insert!(
-        "calendula-pimdir-reply",
-        crate::pimdir::intent::PimdirIntentOutput
-    );
+    insert!("calendula-pimdir-reply", PimdirIntentOutput);
     #[cfg(feature = "pimdir")]
-    insert!(
-        "calendula-pimdir-cancel",
-        crate::pimdir::intent::PimdirIntentOutput
-    );
+    insert!("calendula-pimdir-cancel", PimdirIntentOutput);
     #[cfg(feature = "pimdir")]
-    insert!(
-        "calendula-pimdir-search",
-        crate::pimdir::search::PimdirSearchOutput
-    );
+    insert!("calendula-pimdir-search", PimdirSearchOutput);
     #[cfg(feature = "pimdir")]
-    insert!(
-        "calendula-pimdir-count",
-        crate::pimdir::count::PimdirCountOutput
-    );
+    insert!("calendula-pimdir-count", PimdirCountOutput);
 
     #[cfg(feature = "vdir")]
     {
-        insert!(
-            "calendula-vdir-list",
-            crate::vdir::list::VdirCollectionListOutput
-        );
+        insert!("calendula-vdir-list", VdirCollectionListOutput);
         insert!("calendula-vdir-create", IdReceipt);
         insert!("calendula-vdir-rename", IdReceipt);
         insert!("calendula-vdir-delete", IdReceipt);
-        insert!(
-            "calendula-vdir-item-list",
-            crate::vdir::item::list::VdirItemListOutput
-        );
-        insert!(
-            "calendula-vdir-item-get",
-            crate::vdir::item::get::VdirItemGetOutput
-        );
-        insert!(
-            "calendula-vdir-item-add",
-            crate::vdir::item::add::VdirItemAddOutput
-        );
+        insert!("calendula-vdir-item-list", VdirItemListOutput);
+        insert!("calendula-vdir-item-get", VdirItemGetOutput);
+        insert!("calendula-vdir-item-add", VdirItemAddOutput);
         for key in [
             "calendula-vdir-item-update",
             "calendula-vdir-item-delete",

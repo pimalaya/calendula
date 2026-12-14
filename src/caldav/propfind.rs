@@ -10,7 +10,10 @@ use anyhow::Result;
 use clap::Parser;
 use io_webdav::{
     client::WebdavRun,
-    rfc4791::{calendar::CaldavCalendar, item::CaldavItemRef},
+    rfc4791::{
+        calendar::CaldavCalendar,
+        item::{CaldavItemRef, enumerate::CaldavItemEnumOk},
+    },
 };
 use pimalaya_cli::{
     columns::Columns,
@@ -48,27 +51,29 @@ impl CaldavPropfindCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: CaldavClient) -> Result<()> {
         match self.calendar_id {
             None => {
-                let rows = client
-                    .app
-                    .caldav_calendar_list(&mut client.session)?
-                    .into_iter()
-                    .map(CalendarRow::from)
-                    .collect();
-
-                printer.out(CaldavPropfindOutput::Calendars(
-                    CaldavPropfindCalendarsOutput { rows },
-                ))
+                let calendars = client.app.caldav_calendar_list(&mut client.session)?;
+                printer.out(calendars_output(calendars))
             }
             Some(id) => {
                 let enumerated = client.app.caldav_item_enum(&mut client.session, &id, "")?;
-
-                printer.out(CaldavPropfindOutput::Items(CaldavPropfindItemsOutput {
-                    rows: enumerated.refs.into_iter().map(ItemRefRow::from).collect(),
-                    truncated: enumerated.truncated,
-                }))
+                printer.out(items_output(enumerated))
             }
         }
     }
+}
+
+/// What a home-set PROPFIND prints of the calendars it listed.
+fn calendars_output(calendars: impl IntoIterator<Item = CaldavCalendar>) -> CaldavPropfindOutput {
+    let rows = calendars.into_iter().map(CalendarRow::from).collect();
+    CaldavPropfindOutput::Calendars(CaldavPropfindCalendarsOutput { rows })
+}
+
+/// What a calendar PROPFIND prints of the item references it enumerated.
+fn items_output(enumerated: CaldavItemEnumOk) -> CaldavPropfindOutput {
+    CaldavPropfindOutput::Items(CaldavPropfindItemsOutput {
+        rows: enumerated.refs.into_iter().map(ItemRefRow::from).collect(),
+        truncated: enumerated.truncated,
+    })
 }
 
 /// What a PROPFIND prints, which is what it was pointed at.
@@ -242,77 +247,32 @@ impl fmt::Display for CaldavPropfindItemsOutput {
 
 #[cfg(test)]
 mod tests {
-    use pimalaya_cli::printer::CapturePrinter;
-    use serde_json::{Value, json};
-    use url::Url;
+    use std::collections::BTreeSet;
 
-    use super::CaldavPropfindCommand;
-    use crate::{
-        caldav::client::CaldavClient,
-        http_script::{self, Requests, Script},
+    use io_webdav::rfc4791::{
+        calendar::CaldavCalendar,
+        item::{CaldavItemRef, enumerate::CaldavItemEnumOk},
     };
+    use serde_json::{json, to_value};
 
-    /// A home holding the calendar `cal`, its CalDAV properties set.
-    const CALENDARS: &str = r#"<?xml version="1.0"?>
-<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/">
-  <d:response>
-    <d:href>/dav/cal/</d:href>
-    <d:propstat>
-      <d:prop>
-        <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
-        <d:displayname>Cal</d:displayname>
-        <cs:getctag>c1</cs:getctag>
-        <d:sync-token>data:,1</d:sync-token>
-        <c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>
-      </d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>
-</d:multistatus>"#;
-
-    /// A calendar holding `e1.ics`.
-    const ITEMS: &str = r#"<?xml version="1.0"?>
-<d:multistatus xmlns:d="DAV:">
-  <d:response>
-    <d:href>/dav/cal/e1.ics</d:href>
-    <d:propstat>
-      <d:prop><d:getetag>"e1"</d:getetag></d:prop>
-      <d:status>HTTP/1.1 200 OK</d:status>
-    </d:propstat>
-  </d:response>
-</d:multistatus>"#;
-
-    /// A client whose home set is `/dav/`, over a server answering `body`.
-    fn client(body: &str) -> (CaldavClient, Requests) {
-        let (script, requests) = Script::new([http_script::response(207, "application/xml", body)]);
-        let base = Url::parse("https://dav.example.org/").unwrap();
-        let home = base.join("/dav/").unwrap();
-        (CaldavClient::from_parts(script, base, Some(home)), requests)
-    }
-
-    /// What `propfind` prints for `calendar_id`.
-    fn propfind(calendar_id: Option<&str>, body: &str) -> (Value, String) {
-        let (client, requests) = client(body);
-        let cmd = CaldavPropfindCommand {
-            calendar_id: calendar_id.map(str::to_owned),
-        };
-        let mut printer = CapturePrinter::default();
-        cmd.execute(&mut printer, client).unwrap();
-
-        let requests = requests.lock().unwrap();
-        let request = String::from_utf8_lossy(&requests[0]).into_owned();
-        (printer.into_single().unwrap(), request)
-    }
+    use crate::caldav::propfind::{calendars_output, items_output};
 
     /// With no calendar, the listing keeps the shape `caldav list`
     /// printed, key for key.
     #[test]
     fn a_home_propfind_keeps_the_former_listing_shape() {
-        let (json, request) = propfind(None, CALENDARS);
+        let calendar = CaldavCalendar {
+            id: String::from("cal"),
+            href: String::from("/dav/cal/"),
+            display_name: Some(String::from("Cal")),
+            components: BTreeSet::from([String::from("VEVENT")]),
+            ctag: Some(String::from("c1")),
+            sync_token: Some(String::from("data:,1")),
+            ..Default::default()
+        };
 
-        assert!(request.starts_with("PROPFIND /dav/ "), "{request}");
         assert_eq!(
-            json,
+            to_value(calendars_output([calendar])).unwrap(),
             json!({"calendars": [{
                 "id": "cal",
                 "displayName": "Cal",
@@ -328,11 +288,18 @@ mod tests {
     /// With a calendar, its items by id and entity tag, no body.
     #[test]
     fn a_calendar_propfind_enumerates_its_items() {
-        let (json, request) = propfind(Some("cal"), ITEMS);
+        let reference = CaldavItemRef {
+            id: String::from("e1.ics"),
+            href: String::from("/dav/cal/e1.ics"),
+            etag: Some(String::from("e1")),
+        };
+        let enumerated = CaldavItemEnumOk {
+            refs: BTreeSet::from([reference]),
+            truncated: false,
+        };
 
-        assert!(request.starts_with("REPORT /dav/cal/ "), "{request}");
         assert_eq!(
-            json,
+            to_value(items_output(enumerated)).unwrap(),
             json!({"items": [{"id": "e1.ics", "etag": "e1"}], "truncated": false})
         );
     }

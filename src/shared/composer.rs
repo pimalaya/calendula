@@ -210,7 +210,10 @@ fn write_draft(path: &Path, seed: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::write_draft;
+    use crate::shared::composer::write_draft;
+
+    #[cfg(unix)]
+    use std::fs;
 
     /// The draft is its owner's alone, and a path another user holds
     /// first, a file or a link to one, is refused rather than written
@@ -224,17 +227,17 @@ mod tests {
 
         let draft = dir.path().join("draft.ics");
         write_draft(&draft, b"BEGIN:VCALENDAR").unwrap();
-        let mode = std::fs::metadata(&draft).unwrap().permissions().mode();
+        let mode = fs::metadata(&draft).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
-        assert_eq!(std::fs::read(&draft).unwrap(), b"BEGIN:VCALENDAR");
+        assert_eq!(fs::read(&draft).unwrap(), b"BEGIN:VCALENDAR");
 
         let target = dir.path().join("target");
-        std::fs::write(&target, b"theirs").unwrap();
+        fs::write(&target, b"theirs").unwrap();
         let planted = dir.path().join("planted.ics");
         symlink(&target, &planted).unwrap();
 
         assert!(write_draft(&planted, b"mine").is_err());
         assert!(write_draft(&target, b"mine").is_err());
-        assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
+        assert_eq!(fs::read(&target).unwrap(), b"theirs");
     }
 }

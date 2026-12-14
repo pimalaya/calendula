@@ -177,9 +177,10 @@ fn cells(row: &PimdirQueueRow, state: &str, last: Option<&str>) -> [String; 6] {
 
 #[cfg(test)]
 mod tests {
+    use schemars::schema_for;
     use serde_json::json;
 
-    use super::{PimdirQueueListOutput, PimdirQueueRow};
+    use crate::pimdir::queue::list::{PimdirQueueListOutput, PimdirQueueRow};
 
     const STORE: &str = "e2646df031cd876334410c4df14ebd86";
 
@@ -304,7 +305,7 @@ Nothing queued nor parked
     /// A row's tries are an unsigned count, as cardamum's and Himalaya's.
     #[test]
     fn the_attempts_are_an_unsigned_count() {
-        let schema = schemars::schema_for!(PimdirQueueRow);
+        let schema = schema_for!(PimdirQueueRow);
         let attempts = &schema.as_value()["properties"]["attempts"];
 
         assert_eq!(attempts["format"], "uint64", "{attempts}");

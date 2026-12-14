@@ -281,8 +281,9 @@ impl fmt::Display for PimdirQueueShowOutput {
 #[cfg(test)]
 mod tests {
     use io_pimdir::codec::PimdirStoreIdentity;
+    use serde_json::{Value, json};
 
-    use super::*;
+    use crate::pimdir::queue::show::*;
 
     const STORE: &str = "e2646df031cd876334410c4df14ebd86";
 
@@ -312,7 +313,7 @@ mod tests {
         let json = serde_json::to_value(&row).unwrap();
         assert_eq!(
             json,
-            serde_json::json!({
+            json!({
                 "row": 12,
                 "handle": format!("{STORE}.1.12"),
                 "kind": null,
@@ -357,8 +358,8 @@ mod tests {
 
         let object = expected.as_object_mut().unwrap();
         object.insert("state".into(), "pending".into());
-        object.insert("appliedAt".into(), serde_json::Value::Null);
-        object.insert("refusals".into(), serde_json::json!([]));
+        object.insert("appliedAt".into(), Value::Null);
+        object.insert("refusals".into(), json!([]));
         let listed: Vec<String> = object.keys().cloned().collect();
         assert_eq!(json, expected);
 
@@ -425,7 +426,7 @@ mod tests {
         assert_eq!(json["state"], "applied");
         assert_eq!(
             json["refusals"],
-            serde_json::json!([{
+            json!([{
                 "collection": "work",
                 "source": "caldav",
                 "reason": "403 Forbidden",
@@ -456,7 +457,7 @@ mod tests {
 
         let json = serde_json::to_value(&row).unwrap();
         assert_eq!(json["state"], "applied");
-        assert_eq!(json["collection"], serde_json::Value::Null);
+        assert_eq!(json["collection"], Value::Null);
         assert!(row.to_string().contains("deleted since"), "{row}");
     }
 }

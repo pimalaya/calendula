@@ -130,7 +130,9 @@ impl fmt::Display for PimdirQueueCancelOutput {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use serde_json::json;
+
+    use crate::pimdir::queue::cancel::*;
 
     /// Cancelling an unconfirmed row drops it from the queue and undoes
     /// nothing its performer sent (pimdir STORAGE §15.2), so the output
@@ -147,7 +149,7 @@ mod tests {
         let json = serde_json::to_value(&cancelled).unwrap();
         assert_eq!(
             json,
-            serde_json::json!({
+            json!({
                 "row": 9,
                 "handle": "e2646df031cd876334410c4df14ebd86.1.9",
                 "kind": "calendar-reply",

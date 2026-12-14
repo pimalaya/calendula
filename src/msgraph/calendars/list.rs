@@ -46,9 +46,6 @@ impl MsgraphCalendarListCommand {
         }
         .response;
 
-        printer.out(MsgraphCalendarsOutput {
-            calendars: page.value,
-            next_page: page.next_link,
-        })
+        printer.out(MsgraphCalendarsOutput::from(page))
     }
 }

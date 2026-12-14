@@ -16,6 +16,9 @@ use std::{
 use serde_json::Value;
 use tempfile::TempDir;
 
+#[cfg(not(feature = "gcal"))]
+use serde_json::json;
+
 /// Writes `toml` as the configuration of a fresh directory.
 fn config(toml: &str) -> (TempDir, PathBuf) {
     let dir = TempDir::new().unwrap();
@@ -153,8 +156,8 @@ fn the_account_commands_meet_a_backend_left_out() {
 
     let list = json(&run(&path, &["--json", "account", "list"]), 0);
     let account = &list["accounts"][0];
-    assert_eq!(account["backends"], serde_json::json!([]), "{list}");
-    assert_eq!(account["notBuilt"], serde_json::json!(["gcal"]), "{list}");
+    assert_eq!(account["backends"], json!([]), "{list}");
+    assert_eq!(account["notBuilt"], json!(["gcal"]), "{list}");
 
     let out = run(&path, &["account", "list"]);
     let text = String::from_utf8_lossy(&out.stdout);

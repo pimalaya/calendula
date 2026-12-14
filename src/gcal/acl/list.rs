@@ -72,7 +72,7 @@ impl fmt::Display for GcalAclListOutput {
 mod tests {
     use serde_json::json;
 
-    use super::*;
+    use crate::gcal::acl::list::*;
 
     /// The rules print as Google sent them, the scope nested as Google
     /// nests it, the text one column each.

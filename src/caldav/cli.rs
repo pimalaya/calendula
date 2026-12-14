@@ -7,17 +7,20 @@ use anyhow::Result;
 use clap::Subcommand;
 use pimalaya_cli::printer::Printer;
 
-use crate::caldav::{
-    client::{CaldavClient, check_calendar_id, check_item_id, check_new_calendar_id},
-    delete::CaldavDeleteCommand,
-    discover::CaldavDiscoverCommand,
-    get::CaldavGetCommand,
-    mkcalendar::CaldavMkcalendarCommand,
-    propfind::CaldavPropfindCommand,
-    proppatch::CaldavProppatchCommand,
-    put::CaldavPutCommand,
-    report::cli::CaldavReportCommand,
-    rmcol::CaldavRmcolCommand,
+use crate::{
+    caldav::{
+        client::{self, CaldavClient, check_calendar_id, check_item_id, check_new_calendar_id},
+        delete::CaldavDeleteCommand,
+        discover::CaldavDiscoverCommand,
+        get::CaldavGetCommand,
+        mkcalendar::CaldavMkcalendarCommand,
+        propfind::CaldavPropfindCommand,
+        proppatch::CaldavProppatchCommand,
+        put::CaldavPutCommand,
+        report::cli::CaldavReportCommand,
+        rmcol::CaldavRmcolCommand,
+    },
+    shared::refusal,
 };
 
 /// CalDAV-specific API.
@@ -84,7 +87,7 @@ impl CaldavCommand {
             Self::Delete(cmd) => cmd.execute(printer, client),
         };
 
-        crate::shared::refusal::print(printer, &[crate::caldav::client::refusal], result)
+        refusal::print(printer, &[client::refusal], result)
     }
 }
 

@@ -8,7 +8,9 @@ use core::fmt;
 use anyhow::{Result, bail};
 use chrono::NaiveDate;
 use clap::Parser;
-use io_msgraph::v1::{client::MsgraphRun, rest::users::events::delta::MsgraphEventDelta};
+use io_msgraph::v1::{
+    client::MsgraphRun, page::MsgraphPage, rest::users::events::delta::MsgraphEventDelta,
+};
 use pimalaya_cli::{
     clap::args::PageTokenArg,
     fields::Fields,
@@ -107,11 +109,7 @@ impl MsgraphEventDeltaCommand {
         }
         .response;
 
-        printer.out(MsgraphEventDeltaOutput {
-            events: page.value,
-            next_page: page.next_link,
-            delta_link: page.delta_link,
-        })
+        printer.out(MsgraphEventDeltaOutput::from(page))
     }
 }
 
@@ -130,6 +128,18 @@ pub struct MsgraphEventDeltaOutput {
     /// The link opening the next round, when the round ended here.
     #[serde(rename = "@odata.deltaLink", skip_serializing_if = "Option::is_none")]
     pub delta_link: Option<String>,
+}
+
+impl From<MsgraphPage<MsgraphEventDelta>> for MsgraphEventDeltaOutput {
+    /// The page Graph answered, its `@odata.nextLink` as `nextPage`, the
+    /// round's `@odata.deltaLink` kept raw on its last page.
+    fn from(page: MsgraphPage<MsgraphEventDelta>) -> Self {
+        Self {
+            events: page.value,
+            next_page: page.next_link,
+            delta_link: page.delta_link,
+        }
+    }
 }
 
 impl fmt::Display for MsgraphEventDeltaOutput {

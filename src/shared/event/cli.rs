@@ -19,6 +19,9 @@ use crate::{
     },
 };
 
+#[cfg(feature = "pimdir")]
+use crate::shared::event::search::EventSearchCommand;
+
 /// Manage events (VEVENT) using the unified API.
 #[derive(Debug, Subcommand)]
 pub enum EventCommand {
@@ -31,7 +34,7 @@ pub enum EventCommand {
     Read(EventReadCommand),
     #[cfg(feature = "pimdir")]
     #[command(after_long_help = capability::help("event", "search"))]
-    Search(crate::shared::event::search::EventSearchCommand),
+    Search(EventSearchCommand),
     #[command(alias = "create", after_long_help = capability::help("event", "add"))]
     Add(Box<EventCreateCommand>),
     #[command(after_long_help = capability::help("event", "update"))]

@@ -466,7 +466,16 @@ fn title(summary: PimdirSummary) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use io_pimdir::client::{PimdirStore, producer::PimdirActionStatus};
+    use std::{ops::Deref, path::Path};
+
+    use io_pimdir::{
+        change::PimdirWriteOp,
+        client::{PimdirStore, producer::PimdirActionStatus},
+        codec,
+        collection::{PimdirCheckpoint, PimdirCollectionId, PimdirScope},
+    };
+    use rusqlite::Connection;
+    use tempfile::{TempDir, tempdir};
 
     use crate::{
         config::PimdirConfig,
@@ -474,20 +483,73 @@ mod tests {
         pimdir::backend::PimdirBackend,
     };
 
+    /// A temporary directory holding a pimdir store this process owns for as
+    /// long as the directory lives.
+    ///
+    /// A store opened again after its last handle dropped takes its owner lock
+    /// anew, and a child another test spawns holds the dropped lock until it
+    /// executes, so that open finds the store owned. The handle held here keeps
+    /// the lock in this process: every later open shares it.
+    struct StoreDir {
+        _owner: PimdirStore,
+        dir: TempDir,
+    }
+
+    impl Deref for StoreDir {
+        type Target = TempDir;
+
+        fn deref(&self) -> &TempDir {
+            &self.dir
+        }
+    }
+
+    /// A fresh [`StoreDir`], its store created.
+    fn store_dir() -> StoreDir {
+        let dir = tempdir().unwrap();
+        let owner = PimdirStore::open(dir.path()).unwrap();
+
+        StoreDir { _owner: owner, dir }
+    }
+
+    /// Records the `caldav` source as syncing `collection` of the store at
+    /// `root`, under `account` when given, as a complete sync round does.
+    fn sync_from(root: &Path, account: Option<&str>, collection: &str) {
+        let mut store = PimdirStore::open(root).unwrap();
+        if let Some(account) = account {
+            store = store.for_account(account);
+        }
+        store
+            .for_source("caldav")
+            .unwrap()
+            .write(vec![
+                PimdirWriteOp::OpenRound {
+                    collection: PimdirCollectionId(collection.into()),
+                    scope: PimdirScope::unbounded(),
+                    band: false,
+                },
+                PimdirWriteOp::CloseRound {
+                    collection: PimdirCollectionId(collection.into()),
+                    coverage: PimdirScope::unbounded(),
+                    checkpoint: Some(PimdirCheckpoint(b"0".to_vec())),
+                },
+            ])
+            .unwrap();
+    }
+
     const EVENT: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//t//EN\r\n\
         BEGIN:VEVENT\r\nUID:standup@example.org\r\nDTSTAMP:20260101T000000Z\r\n\
         DTSTART:20261120T090000Z\r\nSUMMARY:Standup\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
 
     /// A store holding the calendars `cal` and `other`, one event queued
     /// for creation in `cal`, and a backend over it.
-    fn store() -> (crate::pimdir::client::StoreDir, PimdirBackend) {
-        let dir = crate::pimdir::client::store_dir();
+    fn store() -> (StoreDir, PimdirBackend) {
+        let dir = store_dir();
         let store = PimdirStore::open(dir.path()).unwrap();
         store.ensure_collection("cal", "text/calendar").unwrap();
         store.ensure_collection("other", "text/calendar").unwrap();
         drop(store);
         for collection in ["cal", "other"] {
-            crate::pimdir::client::sync_from(dir.path(), None, collection);
+            sync_from(dir.path(), None, collection);
         }
 
         let config = PimdirConfig {
@@ -521,7 +583,7 @@ mod tests {
         assert_eq!(row.link_id.as_deref(), Some("standup@example.org"));
         assert_eq!(row.item_id, None);
         assert_eq!(row.summary.as_deref(), Some("Standup"));
-        let row: io_pimdir::codec::PimdirActionHandle = row.handle.parse().unwrap();
+        let row: codec::PimdirActionHandle = row.handle.parse().unwrap();
         assert_eq!(row.store, Some(backend.store_identity().unwrap()));
 
         let status = backend.queue_row(&row).unwrap();
@@ -637,7 +699,7 @@ mod tests {
         backend.create_item("cal", other.into_bytes()).unwrap();
         drop(backend);
 
-        let db = rusqlite::Connection::open(dir.path().join("pimdir.db")).unwrap();
+        let db = Connection::open(dir.path().join("pimdir.db")).unwrap();
         let sql = "UPDATE queue SET payload = replace(payload, '\"v\":1', '\"w\":1') \
                    WHERE id = (SELECT min(id) FROM queue)";
         assert_eq!(db.execute(sql, []).unwrap(), 1);

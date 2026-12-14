@@ -574,7 +574,7 @@ fn time_line(name: &str, start: &PimdirTime, value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{fs, ops::Deref, path::Path, slice};
 
     use io_pimdir::{
         change::PimdirWriteOp,
@@ -584,7 +584,7 @@ mod tests {
                 PimdirIndex, PimdirIndexRefreshOptions, PimdirSearchClock, PimdirSearchOptions,
             },
         },
-        collection::PimdirCollectionId,
+        collection::{PimdirCheckpoint, PimdirCollectionId, PimdirScope},
         placement::{
             PimdirBase, PimdirFlags, PimdirHandle, PimdirLevel, PimdirLinkId, PimdirPlacement,
             PimdirStatus,
@@ -599,6 +599,9 @@ mod tests {
         },
     };
     use pimalaya_cli::error::code_of;
+    use rusqlite::Connection;
+    use serde_json::json;
+    use tempfile::{TempDir, tempdir};
 
     use crate::{
         config::PimdirConfig,
@@ -611,7 +614,64 @@ mod tests {
                 PimdirCalendarZones, parse_query,
             },
         },
+        shared::{
+            event::Event,
+            item::{CalendarItemQuery, CalendarTimeRange},
+        },
     };
+
+    /// A temporary directory holding a pimdir store this process owns for as
+    /// long as the directory lives.
+    ///
+    /// A store opened again after its last handle dropped takes its owner lock
+    /// anew, and a child another test spawns holds the dropped lock until it
+    /// executes, so that open finds the store owned. The handle held here keeps
+    /// the lock in this process: every later open shares it.
+    struct StoreDir {
+        _owner: PimdirStore,
+        dir: TempDir,
+    }
+
+    impl Deref for StoreDir {
+        type Target = TempDir;
+
+        fn deref(&self) -> &TempDir {
+            &self.dir
+        }
+    }
+
+    /// A fresh [`StoreDir`], its store created.
+    fn store_dir() -> StoreDir {
+        let dir = tempdir().unwrap();
+        let owner = PimdirStore::open(dir.path()).unwrap();
+
+        StoreDir { _owner: owner, dir }
+    }
+
+    /// Records the `caldav` source as syncing `collection` of the store at
+    /// `root`, under `account` when given, as a complete sync round does.
+    fn sync_from(root: &Path, account: Option<&str>, collection: &str) {
+        let mut store = PimdirStore::open(root).unwrap();
+        if let Some(account) = account {
+            store = store.for_account(account);
+        }
+        store
+            .for_source("caldav")
+            .unwrap()
+            .write(vec![
+                PimdirWriteOp::OpenRound {
+                    collection: PimdirCollectionId(collection.into()),
+                    scope: PimdirScope::unbounded(),
+                    band: false,
+                },
+                PimdirWriteOp::CloseRound {
+                    collection: PimdirCollectionId(collection.into()),
+                    coverage: PimdirScope::unbounded(),
+                    checkpoint: Some(PimdirCheckpoint(b"0".to_vec())),
+                },
+            ])
+            .unwrap();
+    }
 
     /// 2026-11-06T00:00:00Z, the instant the test index is refreshed at.
     const NOW: i64 = 1_793_923_200;
@@ -649,14 +709,14 @@ mod tests {
 
     /// An indexed store of two calendars, `cal` and `work`, one item of
     /// the latter bodiless.
-    fn indexed_store() -> (crate::pimdir::client::StoreDir, PimdirBackend) {
-        let dir = crate::pimdir::client::store_dir();
+    fn indexed_store() -> (StoreDir, PimdirBackend) {
+        let dir = store_dir();
         let store = PimdirStore::open(dir.path()).unwrap();
         store.ensure_collection("cal", "text/calendar").unwrap();
         store.ensure_collection("work", "text/calendar").unwrap();
         drop(store);
         for collection in ["cal", "work"] {
-            crate::pimdir::client::sync_from(dir.path(), None, collection);
+            sync_from(dir.path(), None, collection);
         }
 
         let mut backend = backend(dir.path(), None);
@@ -819,16 +879,13 @@ mod tests {
 
     /// A store of `items` in `cal`, indexed at [`NOW`] reading floating
     /// times and dates in `zone`.
-    fn zoned_store(
-        zone: &str,
-        items: &[String],
-    ) -> (crate::pimdir::client::StoreDir, PimdirBackend) {
-        let dir = crate::pimdir::client::store_dir();
+    fn zoned_store(zone: &str, items: &[String]) -> (StoreDir, PimdirBackend) {
+        let dir = store_dir();
         PimdirStore::open(dir.path())
             .unwrap()
             .ensure_collection("cal", "text/calendar")
             .unwrap();
-        crate::pimdir::client::sync_from(dir.path(), None, "cal");
+        sync_from(dir.path(), None, "cal");
 
         let mut backend = backend(dir.path(), None);
         for item in items {
@@ -897,7 +954,7 @@ mod tests {
         // NOTE: a summary column of the wrong type, which the store's
         // CHECKs refuse unless told to ignore them, fails the item's read
         // alone, the index answering from its own tables.
-        let conn = rusqlite::Connection::open(dir.path().join("pimdir.db")).unwrap();
+        let conn = Connection::open(dir.path().join("pimdir.db")).unwrap();
         conn.execute_batch("PRAGMA ignore_check_constraints = ON")
             .unwrap();
         let seq: i64 = offsite.id.parse().unwrap();
@@ -1000,7 +1057,7 @@ mod tests {
         );
 
         for zone in ["Europe/Paris", "America/New_York"] {
-            let (_dir, backend) = zoned_store(zone, std::slice::from_ref(&holiday));
+            let (_dir, backend) = zoned_store(zone, slice::from_ref(&holiday));
             let client = &backend.client;
 
             assert_eq!(events_in(client, "date:2026-11-07", zone), ["Holiday"]);
@@ -1100,22 +1157,21 @@ mod tests {
     #[test]
     fn a_bodiless_event_lists_from_its_summary() {
         let (_dir, mut backend) = indexed_store();
-        let range = crate::shared::item::CalendarTimeRange {
+        let range = CalendarTimeRange {
             start: Some("20261120T000000Z".into()),
             end: Some("20261121T000000Z".into()),
         };
 
         for range in [None, Some(&range)] {
-            let query = crate::shared::item::CalendarItemQuery {
+            let query = CalendarItemQuery {
                 range,
                 ..Default::default()
             };
             let listed = backend.list_items("work", query).unwrap();
             let mut errors = Vec::new();
-            let (events, _) =
-                crate::shared::event::Event::read_all(&listed.items, &mut errors, |item| {
-                    crate::shared::event::Event::try_occurrences(item, range)
-                });
+            let (events, _) = Event::read_all(&listed.items, &mut errors, |item| {
+                Event::try_occurrences(item, range)
+            });
 
             let invoice = events
                 .iter()
@@ -1241,14 +1297,14 @@ mod tests {
 
     #[test]
     fn a_search_reads_the_configured_account_alone() {
-        let dir = crate::pimdir::client::store_dir();
+        let dir = store_dir();
         for account in ["work", "home"] {
             PimdirStore::open(dir.path())
                 .unwrap()
                 .for_account(account)
                 .ensure_collection(format!("{account}/cal"), "text/calendar")
                 .unwrap();
-            crate::pimdir::client::sync_from(dir.path(), Some(account), &format!("{account}/cal"));
+            sync_from(dir.path(), Some(account), &format!("{account}/cal"));
         }
         let (mut work, mut home) = (
             backend(dir.path(), Some("work")),
@@ -1367,11 +1423,11 @@ mod tests {
 
         // NOTE: another store's index reads as outdated.
         let (other, _) = indexed_store();
-        std::fs::copy(other.path().join("index.db"), &index).unwrap();
+        fs::copy(other.path().join("index.db"), &index).unwrap();
         assert_coded(ErrorCode::IndexOutdated);
 
         refresh(dir.path());
-        let db = rusqlite::Connection::open(&index).unwrap();
+        let db = Connection::open(&index).unwrap();
         db.execute_batch(
             "PRAGMA ignore_check_constraints = ON;
              UPDATE index_meta SET format_version = 'search-draft-08';",
@@ -1382,7 +1438,7 @@ mod tests {
         assert!(err.contains("search-draft-08"), "{err}");
 
         for name in ["index.db", "index.db-wal", "index.db-shm"] {
-            let _ = std::fs::remove_file(dir.path().join(name));
+            let _ = fs::remove_file(dir.path().join(name));
         }
         assert_coded(ErrorCode::IndexMissing);
         assert!(!index.exists(), "the index was built");
@@ -1440,7 +1496,7 @@ mod tests {
 
         assert_eq!(
             serde_json::to_value(&coverage).unwrap(),
-            serde_json::json!({
+            json!({
                 "complete": false,
                 "bodiless": 2,
                 "missing": 5,

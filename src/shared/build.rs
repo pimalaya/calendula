@@ -171,7 +171,7 @@ mod tests {
     use serde::Serialize;
     use serde_json::json;
 
-    use super::emit;
+    use crate::shared::build::emit;
 
     /// A printer keeping the text it was handed, and the raw bytes.
     #[derive(Default)]

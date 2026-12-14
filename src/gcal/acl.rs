@@ -95,8 +95,9 @@ impl GcalAclRuleArgs {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+    use io_gcal::v3::rest::acl::GcalAclScope;
 
-    use super::GcalAclRuleArgs;
+    use crate::gcal::acl::GcalAclRuleArgs;
 
     #[derive(Parser)]
     struct Wrap {
@@ -104,7 +105,7 @@ mod tests {
         rule: GcalAclRuleArgs,
     }
 
-    fn scope(args: &[&str]) -> anyhow::Result<io_gcal::v3::rest::acl::GcalAclScope> {
+    fn scope(args: &[&str]) -> anyhow::Result<GcalAclScope> {
         let args = [&["acl"], args].concat();
         Wrap::try_parse_from(args).unwrap().rule.scope()
     }

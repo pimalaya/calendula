@@ -20,7 +20,7 @@
 
 use std::{fmt, path::PathBuf};
 
-use anyhow::Result;
+use anyhow::{Error, Result};
 use io_pimdir::{
     client::{PimdirError, blobs::PimdirBlobs, producer::PimdirProducer, reader::PimdirReader},
     sql::FORMAT_VERSION,
@@ -211,7 +211,7 @@ impl ErrorCode {
 /// index state, and a search query refused or unanswered; an SQL, I/O or
 /// JSON failure gets none. The message is io-pimdir's, but for a store of
 /// another format version, worded by [`version_message`].
-pub(crate) fn store_error(err: PimdirError, context: impl fmt::Display) -> anyhow::Error {
+pub(crate) fn store_error(err: PimdirError, context: impl fmt::Display) -> Error {
     let context = context.to_string();
     let message = match &err {
         PimdirError::Version { found } => version_message(found.as_deref(), FORMAT_VERSION),
@@ -219,8 +219,8 @@ pub(crate) fn store_error(err: PimdirError, context: impl fmt::Display) -> anyho
     };
 
     match ErrorCode::of_pimdir(&err) {
-        Some(code) => anyhow::Error::new(CodedError::new(code, message)).context(context),
-        None => anyhow::Error::new(err).context(context),
+        Some(code) => Error::new(CodedError::new(code, message)).context(context),
+        None => Error::new(err).context(context),
     }
 }
 
@@ -238,74 +238,20 @@ fn version_message(found: Option<&str>, own: &str) -> String {
     refusal.to_string()
 }
 
-/// A temporary directory holding a pimdir store this process owns for as
-/// long as the directory lives.
-///
-/// A store opened again after its last handle dropped takes its owner lock
-/// anew, and a child another test spawns holds the dropped lock until it
-/// executes, so that open finds the store owned. The handle held here keeps
-/// the lock in this process: every later open shares it.
-#[cfg(test)]
-pub(crate) struct StoreDir {
-    _owner: io_pimdir::client::PimdirStore,
-    dir: tempfile::TempDir,
-}
-
-#[cfg(test)]
-impl std::ops::Deref for StoreDir {
-    type Target = tempfile::TempDir;
-
-    fn deref(&self) -> &tempfile::TempDir {
-        &self.dir
-    }
-}
-
-/// A fresh [`StoreDir`], its store created.
-#[cfg(test)]
-pub(crate) fn store_dir() -> StoreDir {
-    let dir = tempfile::tempdir().unwrap();
-    let owner = io_pimdir::client::PimdirStore::open(dir.path()).unwrap();
-
-    StoreDir { _owner: owner, dir }
-}
-
-/// Records the `caldav` source as syncing `collection` of the store at
-/// `root`, under `account` when given, as a complete sync round does.
-#[cfg(test)]
-pub(crate) fn sync_from(root: &std::path::Path, account: Option<&str>, collection: &str) {
-    use io_pimdir::{
-        change::PimdirWriteOp,
-        collection::{PimdirCheckpoint, PimdirCollectionId, PimdirScope},
-    };
-
-    let mut store = io_pimdir::client::PimdirStore::open(root).unwrap();
-    if let Some(account) = account {
-        store = store.for_account(account);
-    }
-    store
-        .for_source("caldav")
-        .unwrap()
-        .write(vec![
-            PimdirWriteOp::OpenRound {
-                collection: PimdirCollectionId(collection.into()),
-                scope: PimdirScope::unbounded(),
-                band: false,
-            },
-            PimdirWriteOp::CloseRound {
-                collection: PimdirCollectionId(collection.into()),
-                coverage: PimdirScope::unbounded(),
-                checkpoint: Some(PimdirCheckpoint(b"0".to_vec())),
-            },
-        ])
-        .unwrap();
-}
-
 #[cfg(test)]
 mod tests {
-    use io_pimdir::{client::PimdirError, codec::PimdirActionError, search::query::PimdirQuery};
+    use io_pimdir::{
+        capability::PimdirRefusal,
+        client::{PimdirError, PimdirNotCurrent},
+        codec::PimdirActionError,
+        search::query::PimdirQuery,
+    };
     use pimalaya_cli::error::code_of;
 
-    use crate::{error::ErrorCode, pimdir::client::store_error};
+    use crate::{
+        error::ErrorCode,
+        pimdir::client::{self, PIMDIR_CODES, store_error},
+    };
 
     /// Every store failure a caller acts on carries the very code io-pimdir
     /// names for it, so a script reads one vocabulary whichever program met
@@ -326,7 +272,7 @@ mod tests {
             PimdirError::HashAlgo {
                 found: "md5".into(),
             },
-            PimdirError::NotCurrent(io_pimdir::client::PimdirNotCurrent::Version { found: 0 }),
+            PimdirError::NotCurrent(PimdirNotCurrent::Version { found: 0 }),
             PimdirError::SyncVersion {
                 found: "sync-draft-07".into(),
             },
@@ -335,7 +281,7 @@ mod tests {
             PimdirError::Owned("/tmp/store".into()),
             PimdirError::Staging("/tmp/store".into()),
             PimdirError::InFlight("/tmp/store".into()),
-            PimdirError::Unsupported(io_pimdir::capability::PimdirRefusal {
+            PimdirError::Unsupported(PimdirRefusal {
                 capability: "calendar.online-meeting".into(),
                 source: "caldav".into(),
                 detail: None,
@@ -379,7 +325,7 @@ mod tests {
     /// The codes relayed keep io-pimdir's spelling, which is Himalaya's.
     #[test]
     fn a_relayed_pimdir_code_keeps_io_pimdirs_spelling() {
-        for (pimdir, ours) in super::PIMDIR_CODES {
+        for (pimdir, ours) in PIMDIR_CODES {
             assert_eq!(serde_json::to_value(ours).unwrap(), *pimdir);
         }
     }
@@ -390,7 +336,7 @@ mod tests {
     /// store is the earlier; neither says to delete the store.
     #[test]
     fn a_store_of_another_version_names_the_drain_or_the_upgrade() {
-        let refused = |found: Option<&str>, own: &str| super::version_message(found, own);
+        let refused = |found: Option<&str>, own: &str| client::version_message(found, own);
 
         for (found, own) in [
             (None, "storage-draft-14"),

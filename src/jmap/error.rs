@@ -4,7 +4,7 @@
 //! as prose and codes them, and codes the refusals a JMAP error chain
 //! carries, as cardamum's jmap/error.rs does.
 
-use std::fmt;
+use std::{error, fmt};
 
 use anyhow::Error;
 use io_jmap::{
@@ -87,12 +87,12 @@ impl fmt::Display for JmapSetRefusal {
     }
 }
 
-impl std::error::Error for JmapSetRefusal {}
+impl error::Error for JmapSetRefusal {}
 
 /// The code of a JMAP refusal in an error chain: a refused write by its
 /// SetError type, a method error `forbidden` and an HTTP 403
 /// `permission-denied`, an HTTP 429 `rate-limited`.
-pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
+pub(crate) fn refusal_code(cause: &(dyn error::Error + 'static)) -> Option<ErrorCode> {
     if let Some(err) = cause.downcast_ref::<JmapSetRefusal>() {
         return err.code;
     }
@@ -209,7 +209,7 @@ impl JmapSetError for JmapCalendarSetItemError {
 mod tests {
     use serde_json::json;
 
-    use super::*;
+    use crate::{error, jmap::error::*};
 
     /// A SetError reads as JMAP names it, its properties and description
     /// after it, and is coded by its type.
@@ -228,12 +228,12 @@ mod tests {
             "JMAP CalendarEvent create rejected: invalidProperties (`recurrenceRules`, `x`): \
              unknown property"
         );
-        assert_eq!(crate::error::code(&err), Some(ErrorCode::EventInvalid));
+        assert_eq!(error::code(&err), Some(ErrorCode::EventInvalid));
 
         let code = |kind: &str| {
             let err: JmapCalendarEventSetItemError =
                 serde_json::from_value(json!({"type": kind})).unwrap();
-            crate::error::code(&set_error("x", &err))
+            error::code(&set_error("x", &err))
         };
         assert_eq!(code("forbidden"), Some(ErrorCode::PermissionDenied));
         assert_eq!(code("notFound"), Some(ErrorCode::EventNotFound));
@@ -245,6 +245,6 @@ mod tests {
             serde_json::from_value(json!({"type": "notFound"})).unwrap();
         let err = set_error("JMAP Calendar destroy rejected", &err);
         assert_eq!(err.to_string(), "JMAP Calendar destroy rejected: notFound");
-        assert_eq!(crate::error::code(&err), Some(ErrorCode::CalendarNotFound));
+        assert_eq!(error::code(&err), Some(ErrorCode::CalendarNotFound));
     }
 }

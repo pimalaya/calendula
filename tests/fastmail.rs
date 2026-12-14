@@ -11,14 +11,151 @@
 
 #![cfg(feature = "caldav")]
 
-mod common;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+
+use serde_json::Value;
+
+/// The variable the binary reads its access token from.
+const TOKEN_VAR: &str = "CALENDULA_TEST_TOKEN";
+
+/// The token command of every account the suites write: the token
+/// reaches the binary through its environment, never its arguments nor
+/// its configuration.
+const TOKEN_COMMAND: &str = r#"["printenv", "CALENDULA_TEST_TOKEN"]"#;
+
+/// A token no provider ever issued.
+const MADE_UP: &str = "made-up";
+
+/// What calendula says of a request a provider refuses, whichever the
+/// backend.
+const REFUSED: &str = "HTTP 401";
+
+/// Writes a configuration in `dir` holding `name` as the default
+/// account, made of `lines`, and returns its path.
+fn write_config(dir: &Path, name: &str, lines: &str) -> PathBuf {
+    let config = dir.join("config.toml");
+    let account = format!("[accounts.{name}]\ndefault = true\n{lines}\n");
+    fs::write(&config, account).unwrap();
+    config
+}
+
+/// Runs the built binary against `config`, `token` in its environment,
+/// the configuration's directory as its home and its stdin closed.
+fn calendula(config: &Path, token: &str, args: &[&str]) -> Output {
+    let home = config.parent().unwrap();
+
+    Command::new(env!("CARGO_BIN_EXE_calendula"))
+        .arg("-c")
+        .arg(config)
+        .args(args)
+        .env(TOKEN_VAR, token)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home)
+        .env_remove("XDG_CONFIG_DIRS")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// What a run shows when an assertion fails: its exit code, its stdout,
+/// where failures are printed, and its stderr. The token is in neither,
+/// the binary reading it from its environment only.
+fn failure(out: &Output) -> String {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let code = out.status.code();
+    format!("exit {code:?}, stdout: {stdout}, stderr: {stderr}")
+}
+
+/// The JSON a `--json` run printed, failing unless it exited with
+/// `code`.
+fn json(out: &Output, code: i32) -> Value {
+    assert_eq!(out.status.code(), Some(code), "{}", failure(out));
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|err| panic!("{err}: {}", failure(out)))
+}
+
+/// The failure object a `--json` run printed, failing unless it exited
+/// with 1 and its message holds `refusal`.
+fn json_failure(out: &Output, refusal: &str) -> Value {
+    let error = json(out, 1);
+    let message = error["error"].as_str().unwrap_or_default();
+    assert!(message.contains(refusal), "{error}");
+    assert!(error["sources"].is_array(), "{error}");
+    error
+}
+
+/// The report a `--json` `account check` run printed, failing unless it
+/// exited with 3, the partial outcome, and names `backend` alone, failed
+/// for `refusal`.
+fn json_check_failure(out: &Output, backend: &str, refusal: &str) -> Value {
+    let report = json(out, 3);
+    let backends = report["accounts"][0]["backends"].as_array().unwrap();
+    assert_eq!(backends.len(), 1, "{report}");
+
+    let check = &backends[0];
+    let message = check["error"].as_str().unwrap_or_default();
+    assert_eq!(check["backend"], backend, "{report}");
+    assert_eq!(check["ok"], false, "{report}");
+    assert!(message.contains(refusal), "{report}");
+    report
+}
+
+/// The section `name` of config.sample.toml, the paragraph its `# name`
+/// heading opens, uncommented: the first line setting each field, a
+/// later alternative of it left out (a secret's `raw` after its
+/// `command`), each key of `overrides` set to its value instead.
+fn sample_section(name: &str, overrides: &[(&str, &str)]) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.sample.toml");
+    let sample = fs::read_to_string(path).unwrap();
+    let heading = format!("# {name}");
+
+    let lines = sample.lines().skip_while(|line| *line != heading).skip(1);
+    let mut fields = Vec::new();
+    let mut section = String::new();
+
+    for line in lines.take_while(|line| !line.is_empty()) {
+        let code = line.split('\t').next().unwrap_or_default();
+        let code = code.strip_prefix('#').unwrap_or(code);
+
+        let Some((key, _)) = code.split_once(" = ") else {
+            continue;
+        };
+
+        let secret = key.strip_suffix(".raw").or(key.strip_suffix(".command"));
+        let field = secret.unwrap_or(key);
+
+        if fields.contains(&field) {
+            continue;
+        }
+
+        fields.push(field);
+
+        match overrides.iter().find(|(k, _)| *k == key) {
+            Some((key, value)) => section.push_str(&format!("{key} = {value}\n")),
+            None => section.push_str(&format!("{code}\n")),
+        }
+    }
+
+    assert!(
+        !section.is_empty(),
+        "no {name} section in config.sample.toml"
+    );
+    section
+}
 
 mod anonymous {
     use std::path::{Path, PathBuf};
 
     use tempfile::TempDir;
 
-    use crate::common::*;
+    use crate::{
+        MADE_UP, REFUSED, TOKEN_COMMAND, calendula, json_check_failure, json_failure,
+        sample_section, write_config,
+    };
 
     /// A user no Fastmail account bears, example.org being reserved
     /// (RFC 2606), as a TOML string.

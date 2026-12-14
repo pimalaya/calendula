@@ -3,7 +3,7 @@
 //! The `calendula gcal acl update` command, changing the role an existing
 //! rule grants.
 
-use anyhow::Result;
+use anyhow::{Error, Result};
 use clap::Parser;
 use io_gcal::v3::{
     client::GcalRun,
@@ -137,7 +137,7 @@ fn rule_scope(rule_id: &str, scope: Option<&str>, value: Option<&str>) -> Result
 }
 
 /// A refusal of the command line, coded `usage-invalid`, exit 2.
-fn usage(message: String) -> anyhow::Error {
+fn usage(message: String) -> Error {
     CodedError::new(CommonCode::UsageInvalid, message).into()
 }
 
@@ -146,7 +146,7 @@ mod tests {
     use io_gcal::v3::rest::acl::GcalAclScopeType;
     use pimalaya_cli::error::{CommonCode, code_of};
 
-    use super::rule_scope;
+    use crate::gcal::acl::update::rule_scope;
 
     /// The scope and its value come from the rule id, a restated one
     /// agreeing with it, whatever its case.

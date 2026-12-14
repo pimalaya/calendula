@@ -160,7 +160,7 @@ impl fmt::Display for Backend {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::backend::*;
 
     #[test]
     #[cfg_attr(

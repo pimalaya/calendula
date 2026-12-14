@@ -14,7 +14,7 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 /// Writes one event `id` to the calendar `dir`.
@@ -353,7 +353,7 @@ fn the_agenda_json_holds_its_events_and_its_errors() {
 
     let events = json["events"].as_array().unwrap();
     assert_eq!(events.len(), 3, "{json}");
-    let first = serde_json::json!({
+    let first = json!({
         "id": "a",
         "start": "2026-11-12T09:00:00Z",
         "label": "Standup",

@@ -16,11 +16,30 @@
 //! walks the chain through them, and pimalaya-cli's `with_code` hands the
 //! code to the failure object, which reads coded errors alone.
 
+use std::fmt::Display;
+
 use anyhow::Error;
-use pimalaya_cli::error::{CodedError, PartialOutcome, code_of, with_code};
+use pimalaya_cli::error::{self, CodedError, PartialOutcome, code_of, with_code};
 use pimalaya_config::toml::AccountError;
 use schemars::JsonSchema;
 use serde::Serialize;
+
+use crate::backend;
+
+#[cfg(feature = "caldav")]
+use crate::caldav::client;
+
+#[cfg(feature = "jmap")]
+use crate::jmap;
+
+#[cfg(feature = "gcal")]
+use crate::gcal;
+
+#[cfg(feature = "msgraph")]
+use crate::msgraph;
+
+#[cfg(feature = "vdir")]
+use crate::vdir;
 
 /// The stable codes, each serialised in kebab-case.
 ///
@@ -217,7 +236,7 @@ pub enum ErrorCode {
 }
 
 /// The error of one item a command could not list or act on.
-pub type ItemError = pimalaya_cli::error::ItemError<ErrorCode>;
+pub type ItemError = error::ItemError<ErrorCode>;
 
 /// The `errors` entry of the item `id` a listing could not read: coded by
 /// the refusal `err` carries, else `event-unreadable`.
@@ -378,7 +397,7 @@ pub fn calendar_default_missing() -> Error {
 /// loaded unread, this build leaving that backend out, naming the first of
 /// the account's `built` backends, which `--backend` reaches instead.
 pub fn backend_not_built(backend: &str, built: &[&str]) -> Error {
-    let mut message = crate::backend::not_built(backend);
+    let mut message = backend::not_built(backend);
 
     if let Some(other) = built.first() {
         message.push_str(&format!(
@@ -401,7 +420,7 @@ pub fn backend_not_built(backend: &str, built: &[&str]) -> Error {
     )),
     allow(dead_code)
 )]
-pub fn recoded(code: ErrorCode, err: impl std::fmt::Display) -> Error {
+pub fn recoded(code: ErrorCode, err: impl Display) -> Error {
     CodedError::new(code, err.to_string()).into()
 }
 
@@ -437,15 +456,15 @@ type Refusal = fn(&(dyn std::error::Error + 'static)) -> Option<ErrorCode>;
 fn refusal_code(err: &Error) -> Option<ErrorCode> {
     let refusals: &[Refusal] = &[
         #[cfg(feature = "caldav")]
-        crate::caldav::client::refusal_code,
+        client::refusal_code,
         #[cfg(feature = "jmap")]
-        crate::jmap::error::refusal_code,
+        jmap::error::refusal_code,
         #[cfg(feature = "gcal")]
-        crate::gcal::client::refusal_code,
+        gcal::client::refusal_code,
         #[cfg(feature = "msgraph")]
-        crate::msgraph::backend::refusal_code,
+        msgraph::backend::refusal_code,
         #[cfg(feature = "vdir")]
-        crate::vdir::client::refusal_code,
+        vdir::client::refusal_code,
     ];
 
     err.chain()

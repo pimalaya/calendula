@@ -25,7 +25,7 @@ pub mod read;
 pub mod search;
 pub mod update;
 
-use anyhow::Result;
+use anyhow::{Error, Result};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use ical::{component::IcalComponentKind, tree::error::IcalParseError};
 use jiff::{Timestamp, tz::TimeZone};
@@ -281,7 +281,7 @@ impl Event {
 /// `calendar_id`, hold no VEVENT, so a to-do or a journal entry sharing the
 /// calendar is never read, replaced or deleted through `event`. Bytes that
 /// do not parse pass, as a listing names them.
-pub fn ensure_event(contents: &[u8], event_id: &str, calendar_id: &str) -> anyhow::Result<()> {
+pub fn ensure_event(contents: &[u8], event_id: &str, calendar_id: &str) -> Result<()> {
     if may_hold_kind(contents, IcalComponentKind::VEvent) {
         return Ok(());
     }
@@ -293,7 +293,7 @@ pub fn ensure_event(contents: &[u8], event_id: &str, calendar_id: &str) -> anyho
 /// Refuses `event-invalid` an iCalendar source holding no VEVENT, so `event
 /// add` and `event update` never write a to-do or a journal entry. Bytes
 /// that do not parse pass, the backend judging them as written.
-pub fn ensure_event_source(contents: &[u8]) -> anyhow::Result<()> {
+pub fn ensure_event_source(contents: &[u8]) -> Result<()> {
     if may_hold_kind(contents, IcalComponentKind::VEvent) {
         return Ok(());
     }
@@ -304,8 +304,8 @@ pub fn ensure_event_source(contents: &[u8]) -> anyhow::Result<()> {
 }
 
 /// The failure of an item whose bytes do not parse as iCalendar.
-fn unparsed(item: &CalendarItem, err: IcalParseError) -> anyhow::Error {
-    anyhow::Error::from(err).context(format!("Cannot parse item `{}` as iCalendar", item.id))
+fn unparsed(item: &CalendarItem, err: IcalParseError) -> Error {
+    Error::from(err).context(format!("Cannot parse item `{}` as iCalendar", item.id))
 }
 
 /// The event standing in for an item whose body is not local, if any.
@@ -363,7 +363,7 @@ fn parse_stamp(stamp: &str) -> Option<NaiveDateTime> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::shared::event::*;
 
     const CALENDAR: &str = concat!(
         "BEGIN:VCALENDAR\r\n",

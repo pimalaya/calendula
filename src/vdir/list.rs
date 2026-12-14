@@ -112,7 +112,7 @@ impl From<VdirCollection> for CollectionRow {
 mod tests {
     use serde_json::json;
 
-    use super::*;
+    use crate::vdir::list::*;
 
     /// A collection prints the metadata its marker files hold as a record,
     /// as cardamum's does, and no empty line for a file it lacks.

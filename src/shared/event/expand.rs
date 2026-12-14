@@ -1090,9 +1090,11 @@ fn alarm(component: &IcalComponent<'_>) -> Option<EventAlarm> {
 
 #[cfg(test)]
 mod tests {
+    use chrono::NaiveDate;
+    use jiff::tz::TimeZone;
     use serde_json::{Value, json};
 
-    use super::*;
+    use crate::shared::event::expand::*;
 
     /// An item of one calendar holding `events`, `zones` before them.
     fn item(zones: &str, events: &str) -> CalendarItem {
@@ -1122,8 +1124,8 @@ mod tests {
 
     /// A day window, both bounds inclusive.
     fn days(from: &str, to: &str) -> CalendarTimeRange {
-        let day = |day: &str| chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").unwrap();
-        CalendarTimeRange::from_days_in(Some(day(from)), Some(day(to)), &jiff::tz::TimeZone::UTC)
+        let day = |day: &str| NaiveDate::parse_from_str(day, "%Y-%m-%d").unwrap();
+        CalendarTimeRange::from_days_in(Some(day(from)), Some(day(to)), &TimeZone::UTC)
             .unwrap()
             .unwrap()
     }
