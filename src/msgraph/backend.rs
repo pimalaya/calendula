@@ -790,7 +790,7 @@ pub(crate) fn refusal(
 
 #[cfg(test)]
 mod tests {
-    use io_free::net::connect::NetEndpoint;
+    use io_net::connect::NetEndpoint;
 
     use super::*;
     use crate::http_script::Script;

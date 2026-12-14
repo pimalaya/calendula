@@ -20,8 +20,9 @@ use std::{collections::HashMap, path::PathBuf};
 use anyhow::Result;
 #[cfg(any(feature = "caldav", feature = "jmap"))]
 use anyhow::bail;
-use io_free::{fs::path::FsPath, run::Run};
-use io_free_hosts::fs::std::fs_path_from_std;
+use io_free::run::Run;
+use io_fs::path::FsPath;
+use io_fs_std::fs_path_from_std;
 #[cfg(any(
     feature = "caldav",
     feature = "jmap",

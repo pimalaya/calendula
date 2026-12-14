@@ -12,12 +12,13 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::Result;
-use io_free::{buffer::ReadBuffers, net::connect::NetProfile, run::Run};
-use io_free_hosts::net::{
+use io_free::{buffer::ReadBuffers, run::Run};
+use io_http::rfc9112::read_headers::HTTP_DEFAULT_MAX_HEADERS_LEN;
+use io_net::connect::NetProfile;
+use io_net_std::{
     proxy::NetProxy,
     view::{NetProfileView, NetView},
 };
-use io_http::rfc9112::read_headers::HTTP_DEFAULT_MAX_HEADERS_LEN;
 use pimalaya_config::{
     net::{ProxyConfig, TlsConfig, profile_view},
     secret::SecretResolver,
@@ -40,7 +41,7 @@ const READ_BUFFER_LIMIT: usize = 16 * HTTP_DEFAULT_MAX_HEADERS_LEN;
 
 io_free::app! {
     net: crate::app::net;
-    env: io_free_hosts::env::std;
+    env: io_env_std;
 }
 
 /// The configuration a remote catalogue is built from: the view its net

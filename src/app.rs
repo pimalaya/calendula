@@ -1,7 +1,7 @@
 //! # Catalogues
 //!
 //! The io-free catalogues calendula runs every coroutine on, declared with
-//! io-free's `app!` from io-free-hosts' modules.
+//! io-free's `app!` from the std host of each domain.
 //!
 //! [`local`] serves what runs on this machine: the configuration loading,
 //! the secret commands and the vdir store. [`remote`] serves the network

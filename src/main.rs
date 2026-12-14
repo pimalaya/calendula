@@ -25,10 +25,11 @@
 //! The `pimalaya_cli` and `pimalaya_config` toolkits supply the clap
 //! scaffolding, the printer and its plain text shapes, the welcome, the REPL
 //! and MCP core; the TOML loading, the accounts, the secrets and the `tls`
-//! and `proxy` tables. io-free-hosts supplies the modules answering the
-//! network, filesystem, environment, process and random requests, with
-//! their TLS providers and the proxy decision. Every coroutine lives in
-//! those libraries and calendula implements none.
+//! and `proxy` tables. The std host of each domain (io-net-std, io-fs-std,
+//! io-env-std, io-process-std, io-random-std) supplies the module answering
+//! the network, filesystem, environment, process and random requests,
+//! io-net-std with the TLS providers and the proxy decision. Every
+//! coroutine lives in those libraries and calendula implements none.
 //!
 //! calendula runs those coroutines on io-free catalogues of its own
 //! ([`app`]): the local one loads the configuration, runs the secret

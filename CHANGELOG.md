@@ -13,7 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Changed
 
 - Changed the minimum Rust version to 1.92.
-- Changed every coroutine to run on io-free catalogues of io-free-hosts' modules, pimalaya-stream and io-proxy gone: the configuration loads and the secret commands run on the local one, each network backend on a remote one of its own, through the libraries' extension traits rather than their clients.
+- Changed every coroutine to run on io-free catalogues over the std host of each domain (io-net-std, io-fs-std, io-env-std, io-process-std, io-random-std), pimalaya-stream and io-proxy gone: the configuration loads and the secret commands run on the local one, each network backend on a remote one of its own, through the libraries' extension traits rather than their clients.
 - Changed the `tls` and `proxy` tables to pimalaya-config's shared ones, read as before: the same keys, an unknown one refused by serde alone.
 - Changed a CalDAV `auth.basic.username` holding a colon, which the `user:password` pair of Basic cannot carry, to be refused before connecting.
 - Changed every network backend (CalDAV, JMAP, Google Calendar, Microsoft Graph) to wait one minute at most for the connect, the TLS handshake, each read and each write, each socket operation its own budget. A read already waited a minute; a connect or a write slower than that now fails.
@@ -21,10 +21,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Changed JMAP to send each request to the origin the session names for it (`apiUrl`, `uploadUrl`, `downloadUrl`, RFC 8620 section 2), keeping one connection per origin, and to refuse a session read over `https` naming another scheme.
 - Changed Google Calendar, Microsoft Graph and a CalDAV `home` to connect at their first request rather than when their client is built.
 - Changed the redirects a CalDAV discovery or a JMAP session discovery reads to 301, 302, 303, 307 and 308 alone, and the refused CalDAV redirect to read `WebDAV server returned unexpected redirect to <url>`.
-- Changed the errors of the backend libraries to read as their chain, one level per message, the causes in `sources`, and a vdir filesystem failure to read `Vdir filesystem request on <path> failed`, its cause in io-free's words (`Permission denied on path` for `Permission denied (os error 13)`). Codes and exit statuses are unchanged.
+- Changed the errors of the backend libraries to read as their chain, one level per message, the causes in `sources`, and a vdir filesystem failure to read `Vdir filesystem request on <path> failed`, its cause in io-fs's words (`Permission denied on path` for `Permission denied (os error 13)`). Codes and exit statuses are unchanged.
 - Changed the ALPN identifiers of each HTTP backend to be offered under native-tls too, where only rustls offered them.
 - Changed the vdir backend to flush each file it writes and its directory before reporting the write done, staging it on a temporary file named at random that is never replaced.
-- Changed the `rustls-ring`, `rustls-aws`, `native-tls` and `vendored` features to enable io-free-hosts' alone, the io-* crates declaring no TLS feature any more.
+- Changed the `rustls-ring`, `rustls-aws`, `native-tls` and `vendored` features to enable io-net-std's alone, the io-* crates declaring no TLS feature any more.
 
 ### Fixed
 

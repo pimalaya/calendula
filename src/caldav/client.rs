@@ -432,7 +432,7 @@ pub(crate) fn refusal(
 
 #[cfg(test)]
 mod tests {
-    use io_free::net::connect::NetEndpoint;
+    use io_net::connect::NetEndpoint;
     use io_webdav::client::{WebdavRun, WebdavSession};
     use pimalaya_config::secret::SecretResolver;
     use secrecy::SecretString;

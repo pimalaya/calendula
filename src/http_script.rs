@@ -10,14 +10,14 @@ use std::{
 };
 
 use io_free::{
-    buffer::HostBuffers,
-    net::{
-        Handle, NetClose, NetError, NetIo, NetWrite, NetYield,
-        connect::{NetConnect, NetEndpoint},
-        tls::NetTlsUpgrade,
-    },
+    buffer::{Handle, HostBuffers},
     pump::Answer,
     vocab::Yields,
+};
+use io_net::{
+    NetAnswer, NetClose, NetError, NetIo, NetWrite, NetYield,
+    connect::{NetConnect, NetEndpoint},
+    tls::NetTlsUpgrade,
 };
 
 /// The requests a [`Script`] received, each as written.
@@ -108,8 +108,7 @@ impl Script {
                     .extend_from_slice(&params.bytes);
                 answer.reply(<V as Yields<NetWrite>>::reply(Ok(())));
             }
-            NetYield::Close(handle) => {
-                answer.buffers().remove(handle);
+            NetYield::Close(_) => {
                 answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
             }
             NetYield::Read(params) => {

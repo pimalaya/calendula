@@ -12,7 +12,7 @@
 
 use anyhow::{Result, anyhow, bail};
 use ical::component::IcalComponentKind;
-use io_free::fs::FsError;
+use io_fs::FsError;
 use io_vdir::{
     client::{VdirRun, error::VdirClientError},
     collection::VdirCollection,

@@ -29,12 +29,12 @@ Each backend sits behind its own cargo feature, and a network backend needs one 
 | `msgraph`     | io-msgraph (`client`) on the remote catalogue: the Microsoft Graph calendar backend and its iCalendar projection |
 | `vdir`        | io-vdir (`client`) on the local catalogue: the local vdir home            |
 | `pimdir`      | io-pimdir with its search index: the local pimdir store, its own blocking client |
-| `rustls-ring` | Rustls with the ring crypto provider, the default TLS provider, on io-free-hosts alone |
-| `rustls-aws`  | Rustls with the aws-lc crypto provider, on io-free-hosts alone            |
-| `native-tls`  | the platform TLS stack, on io-free-hosts alone                            |
+| `rustls-ring` | Rustls with the ring crypto provider, the default TLS provider, on io-net-std alone |
+| `rustls-aws`  | Rustls with the aws-lc crypto provider, on io-net-std alone               |
+| `native-tls`  | the platform TLS stack, on io-net-std alone                               |
 | `vendored`    | SQLite, and OpenSSL under `native-tls`, built from source rather than linked |
 
-Every coroutine runs on an io-free catalogue of io-free-hosts' modules (src/app.rs): the local one (files, environment, processes, random bytes) loads the configuration, runs the secret commands and serves vdir; the remote one, one per network backend client, runs io-http's layer and the protocol coroutines over calendula's net module wrapping io-free-hosts' one, which decides each connection's proxy and TLS from the backend's `tls` and `proxy` tables. The protocol crates take their `client` feature and ship no client: calendula calls their extension traits (`WebdavRun`, `JmapRun`, `GcalRun`, `MsgraphRun`, `VdirRun`) on its `App`.
+Every coroutine runs on an io-free catalogue of the std host crate of each domain (src/app.rs): the local one (files, environment, processes, random bytes, on io-fs-std, io-env-std, io-process-std and io-random-std) loads the configuration, runs the secret commands and serves vdir; the remote one, one per network backend client, runs io-http's layer and the protocol coroutines over calendula's net module wrapping [pimalaya/io-net-std](https://github.com/pimalaya/io-net-std)'s one, which decides each connection's proxy and TLS from the backend's `tls` and `proxy` tables. The protocol crates take their `client` feature and ship no client: calendula calls their extension traits (`WebdavRun`, `JmapRun`, `GcalRun`, `MsgraphRun`, `VdirRun`) on its `App`.
 
 A build with no backend compiles too: it serves `account list`, `completion`, `manual` and `json-schema`, the commands needing a backend failing.
 
