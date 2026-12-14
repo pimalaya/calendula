@@ -888,7 +888,7 @@ dependencies = [
 [[package]]
 name = "io-jmap"
 version = "0.11.1"
-source = "git+https://github.com/pimalaya/io-jmap?branch=coroutine-v2#b83f94e397352ee0a8d22ab2d949ebbd15e8c3bb"
+source = "git+https://github.com/pimalaya/io-jmap?branch=coroutine-v2#abd200fea37a53e4cabdd541176632c827a86557"
 dependencies = [
  "ical-rs",
  "io-free",
@@ -956,7 +956,7 @@ dependencies = [
 [[package]]
 name = "io-oauth"
 version = "0.8.0"
-source = "git+https://github.com/pimalaya/io-oauth?branch=coroutine-v2#4e4a6860825ffc1d16b6600c1034f00a1f397b29"
+source = "git+https://github.com/pimalaya/io-oauth?branch=coroutine-v2#f06d12e5ad5b102d319e8b336d09a9a554fbcdc7"
 dependencies = [
  "base64-codec",
  "getrandom 0.4.3",
@@ -1065,7 +1065,7 @@ dependencies = [
 [[package]]
 name = "io-vdir"
 version = "0.3.0"
-source = "git+https://github.com/pimalaya/io-vdir?branch=coroutine-v2#a68811c996dfbb3a6bcafb7d1ca9895cc98c7ff5"
+source = "git+https://github.com/pimalaya/io-vdir?branch=coroutine-v2#d53217be84e422af23e91a64b3c7bc73619e2f77"
 dependencies = [
  "io-free",
  "io-fs",
@@ -1076,7 +1076,7 @@ dependencies = [
 [[package]]
 name = "io-webdav"
 version = "0.14.0"
-source = "git+https://github.com/pimalaya/io-webdav?branch=coroutine-v2#a9c6352e604a52a20a9d4d8104a9402ea4e9f252"
+source = "git+https://github.com/pimalaya/io-webdav?branch=coroutine-v2#0a3f0d037f08da8423567d7887e1701bb044be36"
 dependencies = [
  "io-free",
  "io-http",
