@@ -29,16 +29,10 @@ use io_fs_std::fs_path_from_std;
     feature = "gcal",
     feature = "msgraph"
 ))]
-use pimalaya_config::net::{ProxyConfig, TlsConfig};
-#[cfg(any(
-    feature = "caldav",
-    feature = "jmap",
-    feature = "gcal",
-    feature = "msgraph"
-))]
 use pimalaya_config::secret::Secret;
 use pimalaya_config::{
     command::CommandConfig,
+    net::{ProxyConfig, TlsConfig},
     toml::{LoadError, TomlConfig, load},
 };
 use serde::Deserialize;
@@ -140,23 +134,29 @@ pub struct AccountConfig {
     #[serde(default)]
     pub event: EventConfig,
     /// Proxy every network backend of this account goes through, unless
-    /// its own block names one.
-    #[cfg(any(
-        feature = "caldav",
-        feature = "jmap",
-        feature = "gcal",
-        feature = "msgraph"
-    ))]
+    /// its own block names one, read by every build.
+    #[cfg_attr(
+        not(any(
+            feature = "caldav",
+            feature = "jmap",
+            feature = "gcal",
+            feature = "msgraph"
+        )),
+        allow(dead_code)
+    )]
     #[serde(default)]
     pub proxy: Option<ProxyConfig>,
     /// TLS every network backend of this account uses, each field its own
-    /// `tls` leaves unset taking the account's.
-    #[cfg(any(
-        feature = "caldav",
-        feature = "jmap",
-        feature = "gcal",
-        feature = "msgraph"
-    ))]
+    /// `tls` leaves unset taking the account's, read by every build.
+    #[cfg_attr(
+        not(any(
+            feature = "caldav",
+            feature = "jmap",
+            feature = "gcal",
+            feature = "msgraph"
+        )),
+        allow(dead_code)
+    )]
     pub tls: Option<TlsConfig>,
     /// vdir backend: one local directory per calendar.
     #[cfg(feature = "vdir")]
@@ -200,26 +200,6 @@ pub struct AccountConfig {
     #[cfg(not(feature = "msgraph"))]
     #[serde(default)]
     pub msgraph: Option<IgnoredAny>,
-    /// The account proxy, loaded unread by a build with no network backend.
-    #[cfg(not(any(
-        feature = "caldav",
-        feature = "jmap",
-        feature = "gcal",
-        feature = "msgraph"
-    )))]
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub proxy: Option<IgnoredAny>,
-    /// The account TLS, loaded unread by a build with no network backend.
-    #[cfg(not(any(
-        feature = "caldav",
-        feature = "jmap",
-        feature = "gcal",
-        feature = "msgraph"
-    )))]
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub tls: Option<IgnoredAny>,
 }
 
 impl AccountConfig {
@@ -760,10 +740,13 @@ mod tests {
     }
 
     /// The account's TLS paths expand at load, its client certificate
-    /// with its key, and an absent certificate stays `None`.
+    /// with its key, and an absent certificate stays `None`, in every build
+    /// with a backend.
     #[cfg(any(
+        feature = "vdir",
         feature = "caldav",
         feature = "jmap",
+        feature = "pimdir",
         feature = "gcal",
         feature = "msgraph"
     ))]
@@ -782,6 +765,23 @@ mod tests {
             .tls
             .unwrap();
         assert_eq!(tls.cert, None);
+    }
+
+    /// The account's `tls` and `proxy` tables are read by every build, one
+    /// with no network backend included, a malformed one refused alike.
+    #[test]
+    fn a_malformed_tls_or_proxy_table_is_refused_by_every_build() {
+        let tables = [
+            ("tls.client.cert = \"/me.pem\"", "missing field `key`"),
+            ("tls.rustls.cypto = \"ring\"", "unknown field `cypto`"),
+            ("proxy.user = \"alice\"", "unknown field `user`"),
+        ];
+
+        for (table, expected) in tables {
+            let text = format!("[accounts.a]\n{table}\n");
+            let err = toml::from_str::<Config>(&text).unwrap_err().to_string();
+            assert!(err.contains(expected), "{err}");
+        }
     }
 
     /// A backend's `tls` takes from the account's each field it leaves

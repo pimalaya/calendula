@@ -16,10 +16,10 @@ default = ["rustls-ring", "caldav", "jmap", "gcal", "msgraph", "vdir", "pimdir",
 native-tls = ["io-net-std?/native-tls"]
 rustls-aws = ["io-net-std?/rustls-aws"]
 rustls-ring = ["io-net-std?/rustls-ring"]
-caldav = ["dep:io-webdav", "dep:io-http", "dep:io-net-std", "pimalaya-config/net", "dep:secrecy"]
-jmap = ["dep:io-jmap", "dep:io-http", "dep:io-net-std", "pimalaya-config/net", "dep:blake3", "dep:secrecy", "io-jmap/ical", "ical-rs/jscalendar"]
-gcal = ["dep:io-gcal", "dep:io-http", "dep:io-net-std", "pimalaya-config/net", "dep:secrecy", "io-gcal/ical", "io-http/serde"]
-msgraph = ["dep:io-msgraph", "dep:io-http", "dep:io-net-std", "pimalaya-config/net", "dep:secrecy", "io-msgraph/ical"]
+caldav = ["dep:io-webdav", "dep:io-http", "dep:io-net-std", "pimalaya-config/net-std", "dep:secrecy"]
+jmap = ["dep:io-jmap", "dep:io-http", "dep:io-net-std", "pimalaya-config/net-std", "dep:blake3", "dep:secrecy", "io-jmap/ical", "ical-rs/jscalendar"]
+gcal = ["dep:io-gcal", "dep:io-http", "dep:io-net-std", "pimalaya-config/net-std", "dep:secrecy", "io-gcal/ical", "io-http/serde"]
+msgraph = ["dep:io-msgraph", "dep:io-http", "dep:io-net-std", "pimalaya-config/net-std", "dep:secrecy", "io-msgraph/ical"]
 vdir = ["dep:io-vdir"]
 pimdir = ["dep:ariadne", "dep:io-pimdir", "io-pimdir/search", "io-pimdir/calendar"]
 vendored = ["io-net-std?/vendored", "io-pimdir?/vendored"]
@@ -72,7 +72,7 @@ io-webdav = { version = "0.14.0", default-features = false, features = ["client"
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
 log = { version = "0.4", default-features = false }
 pimalaya-cli = { version = "0.8.1", default-features = false, features = ["mcp", "prompt", "repl", "terminal"] }
-pimalaya-config = { version = "0.6.0", default-features = false, features = ["toml"] }
+pimalaya-config = { version = "0.6.0", default-features = false, features = ["net", "toml"] }
 schemars = { version = "1", default-features = false, features = ["derive"] }
 secrecy = { version = "0.10", default-features = false, optional = true }
 serde = { version = "1", default-features = false, features = ["derive", "std"] }

@@ -25,6 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Changed the ALPN identifiers of each HTTP backend to be offered under native-tls too, where only rustls offered them.
 - Changed the vdir backend to flush each file it writes and its directory before reporting the write done, staging it on a temporary file named at random that is never replaced.
 - Changed the `rustls-ring`, `rustls-aws`, `native-tls` and `vendored` features to enable io-net-std's alone, the io-* crates declaring no TLS feature any more, and only when a network backend is built: a build without one builds no network host.
+- Changed a build without a network backend (`--no-default-features --features rustls-ring,vdir` or `pimdir`) to read the account's `tls` and `proxy` tables as any build does, where it loaded them unread: a malformed one (`tls.client.cert` without its `key`, an unknown key) is now refused there too.
 
 ### Fixed
 
