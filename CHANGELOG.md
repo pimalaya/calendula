@@ -24,7 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Changed the errors of the backend libraries to read as their chain, one level per message, the causes in `sources`, and a vdir filesystem failure to read `Vdir filesystem request on <path> failed`, its cause in io-fs's words (`Permission denied on path` for `Permission denied (os error 13)`). Codes and exit statuses are unchanged.
 - Changed the ALPN identifiers of each HTTP backend to be offered under native-tls too, where only rustls offered them.
 - Changed the vdir backend to flush each file it writes and its directory before reporting the write done, staging it on a temporary file named at random that is never replaced.
-- Changed the `rustls-ring`, `rustls-aws`, `native-tls` and `vendored` features to enable io-net-std's alone, the io-* crates declaring no TLS feature any more.
+- Changed the `rustls-ring`, `rustls-aws`, `native-tls` and `vendored` features to enable io-net-std's alone, the io-* crates declaring no TLS feature any more, and only when a network backend is built: a build without one builds no network host.
 
 ### Fixed
 

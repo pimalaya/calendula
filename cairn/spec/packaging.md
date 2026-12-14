@@ -15,7 +15,7 @@ Each backend SHALL sit behind its own cargo feature (`caldav`, `jmap`, `gcal`, `
 `gcal` SHALL additionally pull the time zone database its projection mints definitions from, so a build without that backend pays neither the dependency nor its embedded data.
 
 ### Requirement: TLS providers are orthogonal
-`rustls-ring` (the default), `rustls-aws` and `native-tls` SHALL each select an io-net-std provider and forward to io-net-std alone, the protocol crates declaring no TLS feature. `vendored` SHALL forward, weakly, to io-net-std and io-pimdir.
+`rustls-ring` (the default), `rustls-aws` and `native-tls` SHALL each select an io-net-std provider and forward to io-net-std alone, weakly, the protocol crates declaring no TLS feature: a provider SHALL build no network host in a build without a network backend. `vendored` SHALL forward, weakly, to io-net-std and io-pimdir.
 
 ### Requirement: Released dependencies, patched only while unreleased
 Dependencies SHALL name released versions. A `[patch.crates-io]` entry is allowed only while a needed change rides unreleased upstream, the cairn change adding it SHALL say what it waits on (Cargo.toml carrying no comment in its dependency or patch sections), and it SHALL be dropped as that crate publishes.
