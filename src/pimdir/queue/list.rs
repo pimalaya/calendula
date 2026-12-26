@@ -12,8 +12,8 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::{
-    error::{ItemError, partial_when},
-    pimdir::backend::PimdirBackend,
+    error::item::{ItemError, partial_when},
+    pimdir::client::PimdirClient,
 };
 
 /// List the rows staged and the parked rows.
@@ -48,13 +48,13 @@ pub struct PimdirQueueListCommand {
 
 impl PimdirQueueListCommand {
     /// Lists the staged rows and the parked ones, and prints them.
-    pub fn execute(self, printer: &mut impl Printer, backend: PimdirBackend) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: PimdirClient) -> Result<()> {
         let calendar = self.calendar.as_deref();
-        let (actions, errors) = backend.pending_rows(calendar)?;
-        let parked = backend.parked_rows(calendar)?;
+        let (actions, errors) = client.pending_rows(calendar)?;
+        let parked = client.parked_rows(calendar)?;
 
         let output = PimdirQueueListOutput {
-            account: backend.name.clone(),
+            account: client.name.to_owned(),
             calendar: self.calendar,
             actions,
             parked,
@@ -177,9 +177,10 @@ fn cells(row: &PimdirQueueRow, state: &str, last: Option<&str>) -> [String; 6] {
 
 #[cfg(test)]
 mod tests {
+    use schemars::schema_for;
     use serde_json::json;
 
-    use super::{PimdirQueueListOutput, PimdirQueueRow};
+    use crate::pimdir::queue::list::{PimdirQueueListOutput, PimdirQueueRow};
 
     const STORE: &str = "e2646df031cd876334410c4df14ebd86";
 
@@ -304,7 +305,7 @@ Nothing queued nor parked
     /// A row's tries are an unsigned count, as cardamum's and Himalaya's.
     #[test]
     fn the_attempts_are_an_unsigned_count() {
-        let schema = schemars::schema_for!(PimdirQueueRow);
+        let schema = schema_for!(PimdirQueueRow);
         let attempts = &schema.as_value()["properties"]["attempts"];
 
         assert_eq!(attempts["format"], "uint64", "{attempts}");

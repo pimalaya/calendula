@@ -1,0 +1,94 @@
+# The oracle's accounts, filled in by run.sh: @WORK@ the run's directory,
+# @USER@ the fresh server user, @PASS@ its password, the servers' URLs.
+
+[accounts.v]
+default = true
+vdir.root = "@WORK@/vdir"
+calendar.default = "personal"
+event.composer = "sed -i s/^SUMMARY:.*/SUMMARY:Composed/"
+
+[accounts.p]
+calendar.default = "cal"
+pimdir.root = "@WORK@/pimdir"
+
+[accounts.sj]
+calendar.default = "b"
+jmap.server = "@STALWART@"
+jmap.auth.basic.username = "@USER@@pimalaya.org"
+jmap.auth.basic.password.raw = "@PASS@"
+
+[accounts.sjs]
+jmap.server = "jmap://@STALWART_HOSTPORT@"
+jmap.auth.basic.username = "@USER@@pimalaya.org"
+jmap.auth.basic.password.raw = "@PASS@"
+
+[accounts.sjsession]
+jmap.server = "@STALWART@/jmap/session"
+jmap.auth.basic.username = "@USER@@pimalaya.org"
+jmap.auth.basic.password.command = "printf %s '@PASS@'"
+
+[accounts.sjbad]
+jmap.server = "@STALWART@"
+jmap.auth.basic.username = "@USER@@pimalaya.org"
+jmap.auth.basic.password.raw = "wrong"
+
+[accounts.sd]
+calendar.default = "default"
+caldav.server = "@STALWART@/dav/cal"
+caldav.auth.basic.username = "@USER@@pimalaya.org"
+caldav.auth.basic.password.raw = "@PASS@"
+
+[accounts.sdhome]
+caldav.home = "@STALWART@/dav/cal/@USER@@pimalaya.org/"
+caldav.auth.basic.username = "@USER@@pimalaya.org"
+caldav.auth.basic.password.raw = "@PASS@"
+
+[accounts.sdbare]
+caldav.server = "@STALWART@"
+caldav.auth.basic.username = "@USER@@pimalaya.org"
+caldav.auth.basic.password.raw = "@PASS@"
+
+[accounts.sdbad]
+caldav.server = "@STALWART@/dav/cal"
+caldav.auth.basic.username = "@USER@@pimalaya.org"
+caldav.auth.basic.password.raw = "wrong"
+
+[accounts.rd]
+caldav.server = "@RADICALE@"
+caldav.auth.basic.username = "@USER@"
+caldav.auth.basic.password.raw = "@PASS@"
+
+[accounts.mg]
+msgraph.auth.token.raw = "oracle-graph-token"
+proxy.url = "@RESPONDER@"
+tls.cert = "@WORK@/ca.pem"
+
+[accounts.gc]
+calendar.default = "primary"
+gcal.auth.token.raw = "oracle-gcal-token"
+proxy.url = "@RESPONDER@"
+tls.cert = "@WORK@/ca.pem"
+
+[accounts.envproxy]
+msgraph.auth.token.raw = "oracle-graph-token"
+tls.cert = "@WORK@/ca.pem"
+
+[accounts.httpsproxy]
+msgraph.auth.token.raw = "oracle-graph-token"
+proxy.url = "https://127.0.0.1:1"
+tls.cert = "@WORK@/ca.pem"
+
+[accounts.credproxy]
+msgraph.auth.token.raw = "oracle-graph-token"
+proxy.url = "http://al%40ice:p%3Ass@127.0.0.1:@RESPONDER_PORT@"
+tls.cert = "@WORK@/ca.pem"
+
+[accounts.silenttls]
+jmap.server = "https://@SILENT@"
+jmap.auth.basic.username = "nobody"
+jmap.auth.basic.password.raw = "nothing"
+
+[accounts.silentplain]
+caldav.home = "http://@SILENT@/dav/"
+caldav.auth.basic.username = "nobody"
+caldav.auth.basic.password.raw = "nothing"

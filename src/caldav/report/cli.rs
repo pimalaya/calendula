@@ -7,7 +7,8 @@ use clap::Subcommand;
 use pimalaya_cli::printer::Printer;
 
 use crate::caldav::{
-    client::{CaldavClient, check_calendar_id, check_item_id},
+    check::{check_calendar_id, check_item_id},
+    client::CaldavClient,
     report::{
         multiget::CaldavReportMultigetCommand, query::CaldavReportQueryCommand,
         raw::CaldavReportRawCommand, sync::CaldavReportSyncCommand,
@@ -37,7 +38,9 @@ impl CaldavReportCommand {
             Self::Query(cmd) => check_calendar_id(&cmd.calendar_id),
             Self::Multiget(cmd) => {
                 check_calendar_id(&cmd.calendar_id)?;
-                cmd.item_ids.iter().try_for_each(|id| check_item_id(id))
+                cmd.item_ids
+                    .iter()
+                    .try_for_each(|id| check_item_id(&cmd.calendar_id, id))
             }
             Self::Sync(cmd) => check_calendar_id(&cmd.calendar_id),
             Self::Raw(cmd) => check_calendar_id(&cmd.calendar_id),

@@ -80,6 +80,56 @@ fn a_listing_shows_the_event_alone() {
     assert_eq!(ids, ["a"], "{json}");
 }
 
+/// A to-do is told by parsing its file: however it is written, it holds
+/// no place in a page of events, and one that does not parse is named,
+/// exiting 3.
+#[test]
+fn a_to_do_is_told_by_parsing_its_file() {
+    let home = account();
+    let calendar = home.path().join("personal");
+    let opening = "BEGIN:VTODO\r\n";
+    let written = [
+        ("0_mark", format!("\u{feff}{TODO}")),
+        ("0_space", format!(" {TODO}")),
+        ("0_folded", TODO.replace(opening, "BEGIN:VT\r\n ODO\r\n")),
+        ("0_params", TODO.replace(opening, "BEGIN;X-A=b:VTODO\r\n")),
+        ("0_two", format!("{TODO}{TODO}")),
+    ];
+    for (id, contents) in &written {
+        fs::write(calendar.join(format!("{id}.ics")), contents).unwrap();
+    }
+
+    let list = |code: i32| {
+        let output = run(home.path(), &["event", "list", "-s", "1"]);
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["events"][0]["id"], "a", "{json}");
+        assert_eq!(json["nextPage"], Value::Null, "{json}");
+        json
+    };
+    list(0);
+
+    for (id, line) in [("z_colon", "NO COLON\r\n"), ("z_stray", "STRAY\r\n")] {
+        let contents = match id {
+            "z_colon" => TODO.replace(opening, &format!("{opening}{line}")),
+            _ => format!("{line}{TODO}"),
+        };
+        fs::write(calendar.join(format!("{id}.ics")), contents).unwrap();
+    }
+
+    let output = run(home.path(), &["event", "list"]);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["events"].as_array().unwrap().len(), 1, "{json}");
+    let errors = json["errors"].as_array().unwrap().iter();
+    let errors = errors.map(|error| [error["id"].as_str(), error["code"].as_str()]);
+    let unreadable = Some("event-unreadable");
+    assert_eq!(
+        Vec::from_iter(errors),
+        [[Some("z_colon"), unreadable], [Some("z_stray"), unreadable]]
+    );
+}
+
 /// Reading, updating (from flags or a source) and deleting the to-do
 /// through `event` fail `event-not-found`, its file left as it was.
 #[test]

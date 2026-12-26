@@ -20,12 +20,13 @@ pub mod delete;
 pub mod expand;
 pub mod fields;
 pub mod list;
+pub mod page;
 pub mod read;
 #[cfg(feature = "pimdir")]
 pub mod search;
 pub mod update;
 
-use anyhow::Result;
+use anyhow::{Error, Result};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use ical::{component::IcalComponentKind, tree::error::IcalParseError};
 use jiff::{Timestamp, tz::TimeZone};
@@ -34,7 +35,10 @@ use schemars::JsonSchema;
 use serde::{Serialize, Serializer};
 
 use crate::{
-    error::{self, ErrorCode, ItemError, event_missing, event_not_found},
+    error::{
+        code::{ErrorCode, event_not_found},
+        item::{ItemError, event_missing, unreadable},
+    },
     shared::{
         ical::may_hold_kind,
         item::{CalendarItem, CalendarTimeRange},
@@ -192,26 +196,14 @@ impl Event {
     }
 
     /// Projects the occurrences of `item`'s events overlapping `range`,
-    /// recurring series expanded, in start order.
-    #[cfg_attr(not(any(feature = "vdir", feature = "msgraph")), allow(dead_code))]
-    pub fn occurrences(item: &CalendarItem, range: Option<&CalendarTimeRange>) -> Vec<Self> {
-        Self::try_occurrences(item, range).unwrap_or_default()
-    }
-
-    /// Projects the occurrences of `item`'s events overlapping `range` as
-    /// [`Event::occurrences`] does, or the reason its bytes do not parse.
+    /// recurring series expanded, in start order, or the reason its bytes
+    /// do not parse.
     pub fn try_occurrences(
         item: &CalendarItem,
         range: Option<&CalendarTimeRange>,
     ) -> Result<Vec<Self>> {
         if item.contents.is_empty() {
             return Ok(stand_in(item));
-        }
-
-        if let Some(windowed) = &item.windowed
-            && Some(&windowed.range) == range
-        {
-            return Ok(tagged(item, windowed.events.clone()));
         }
 
         let events = expand::occurrences(item, range).map_err(|err| unparsed(item, err))?;
@@ -235,7 +227,7 @@ impl Event {
                     events.extend(projected);
                     read += 1;
                 }
-                Err(err) => errors.push(error::unreadable(Some(&item.id), err)),
+                Err(err) => errors.push(unreadable(Some(&item.id), err)),
             }
         }
 
@@ -281,7 +273,7 @@ impl Event {
 /// `calendar_id`, hold no VEVENT, so a to-do or a journal entry sharing the
 /// calendar is never read, replaced or deleted through `event`. Bytes that
 /// do not parse pass, as a listing names them.
-pub fn ensure_event(contents: &[u8], event_id: &str, calendar_id: &str) -> anyhow::Result<()> {
+pub fn ensure_event(contents: &[u8], event_id: &str, calendar_id: &str) -> Result<()> {
     if may_hold_kind(contents, IcalComponentKind::VEvent) {
         return Ok(());
     }
@@ -293,7 +285,7 @@ pub fn ensure_event(contents: &[u8], event_id: &str, calendar_id: &str) -> anyho
 /// Refuses `event-invalid` an iCalendar source holding no VEVENT, so `event
 /// add` and `event update` never write a to-do or a journal entry. Bytes
 /// that do not parse pass, the backend judging them as written.
-pub fn ensure_event_source(contents: &[u8]) -> anyhow::Result<()> {
+pub fn ensure_event_source(contents: &[u8]) -> Result<()> {
     if may_hold_kind(contents, IcalComponentKind::VEvent) {
         return Ok(());
     }
@@ -304,8 +296,8 @@ pub fn ensure_event_source(contents: &[u8]) -> anyhow::Result<()> {
 }
 
 /// The failure of an item whose bytes do not parse as iCalendar.
-fn unparsed(item: &CalendarItem, err: IcalParseError) -> anyhow::Error {
-    anyhow::Error::from(err).context(format!("Cannot parse item `{}` as iCalendar", item.id))
+fn unparsed(item: &CalendarItem, err: IcalParseError) -> Error {
+    Error::from(err).context(format!("Cannot parse item `{}` as iCalendar", item.id))
 }
 
 /// The event standing in for an item whose body is not local, if any.
@@ -363,7 +355,7 @@ fn parse_stamp(stamp: &str) -> Option<NaiveDateTime> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::shared::event::*;
 
     const CALENDAR: &str = concat!(
         "BEGIN:VCALENDAR\r\n",
@@ -391,7 +383,6 @@ mod tests {
             etag: None,
             contents: contents.as_bytes().to_vec(),
             stand_in: None,
-            windowed: None,
         }
     }
 

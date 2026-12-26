@@ -12,10 +12,11 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::{
-    capability::Capability,
-    error::{self, ItemError},
-    shared::{calendar::Calendar, client::CalendarClient},
+    client::Client,
+    error::item::{ItemError, partial_when},
+    shared::calendar::Calendar,
 };
+use io_pim::capability::PimCapability;
 
 /// List the calendars of the active account.
 ///
@@ -34,8 +35,8 @@ use crate::{
 pub struct CalendarListCommand;
 
 impl CalendarListCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: &mut CalendarClient) -> Result<()> {
-        client.require(&[Capability::CalendarList])?;
+    pub fn execute(self, printer: &mut impl Printer, client: &mut Client) -> Result<()> {
+        client.require(&[PimCapability::CalendarList])?;
 
         // NOTE: no backend names a calendar it could not read yet: each
         // reads its calendars whole or fails.
@@ -46,7 +47,7 @@ impl CalendarListCommand {
         };
 
         printer.out(&output)?;
-        error::partial_when(&output.errors)
+        partial_when(&output.errors)
     }
 }
 
@@ -106,7 +107,7 @@ mod tests {
     use pimalaya_cli::listing::Listing;
 
     use crate::{
-        error,
+        error::item::unreadable,
         shared::calendar::{Calendar, list::CalendarListOutput},
     };
 
@@ -144,7 +145,7 @@ work      -        -        Work
 
         output.calendars.truncate(1);
         let err = anyhow!("Cannot read the metadata of calendar `old`");
-        output.errors.push(error::unreadable(Some("old"), err));
+        output.errors.push(unreadable(Some("old"), err));
 
         let expected = "\
 Account:  perso (vdir)

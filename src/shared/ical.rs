@@ -26,7 +26,7 @@ use ical::{
 };
 use pimalaya_cli::{error::CodedError, session::check_stdin};
 
-use crate::{error::ErrorCode, mcp::paths_closed, shared::uuid::uuid_v4};
+use crate::{error::code::ErrorCode, mcp::paths_closed, shared::uuid::uuid_v4};
 
 /// `PRODID` a minted item is stamped with (RFC 5545 3.7.3).
 const PRODID: &str = "-//Pimalaya//calendula//EN";
@@ -269,11 +269,14 @@ fn prop(kind: IcalPropKind, value: IcalValue<'static>) -> IcalProp<'static> {
 #[cfg(test)]
 mod tests {
     #[cfg(any(feature = "vdir", feature = "pimdir"))]
+    use crate::shared::ical::may_hold_kind;
+    #[cfg(any(feature = "vdir", feature = "pimdir"))]
     use ical::component::IcalComponentKind;
 
-    #[cfg(any(feature = "vdir", feature = "pimdir"))]
-    use crate::shared::ical::may_hold_kind;
-    use crate::shared::ical::{blank_event, check, invites, read_source};
+    use crate::{
+        error::{code::ErrorCode, report::code},
+        shared::ical::{blank_event, check, invites, read_source},
+    };
 
     #[test]
     fn a_minted_item_passes_the_check_it_will_be_held_to() {
@@ -317,10 +320,7 @@ mod tests {
     fn a_source_that_is_neither_a_file_nor_an_item_is_refused() {
         let err = read_source("not an ical").unwrap_err();
 
-        assert_eq!(
-            crate::error::code(&err),
-            Some(crate::error::ErrorCode::EventInvalid)
-        );
+        assert_eq!(code(&err), Some(ErrorCode::EventInvalid));
         assert!(err.to_string().contains("neither a readable file"), "{err}");
     }
 

@@ -7,7 +7,7 @@ use std::fmt;
 
 use anyhow::Result;
 use clap::Parser;
-use io_vdir::collection::VdirCollection;
+use io_vdir::{client::VdirRun, collection::VdirCollection};
 use pimalaya_cli::{
     fields::Fields,
     printer::Printer,
@@ -17,7 +17,7 @@ use pimalaya_cli::{
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::vdir::client::VdirClient;
+use crate::vdir::client::{VdirClient, error};
 
 /// List on-disk vdir collections.
 ///
@@ -33,7 +33,10 @@ pub struct VdirCollectionListCommand;
 
 impl VdirCollectionListCommand {
     pub fn execute(self, printer: &mut impl Printer, client: VdirClient) -> Result<()> {
-        let collections = client.list_collections()?;
+        let collections = client
+            .app
+            .vdir_collection_list(&client.session.root)
+            .map_err(error)?;
         let rows = collections.into_iter().map(CollectionRow::from).collect();
         printer.out(VdirCollectionListOutput { rows })
     }
@@ -112,7 +115,7 @@ impl From<VdirCollection> for CollectionRow {
 mod tests {
     use serde_json::json;
 
-    use super::*;
+    use crate::vdir::list::*;
 
     /// A collection prints the metadata its marker files hold as a record,
     /// as cardamum's does, and no empty line for a file it lacks.

@@ -8,7 +8,7 @@ use clap::Subcommand;
 use pimalaya_cli::printer::Printer;
 
 use crate::pimdir::{
-    backend::PimdirBackend,
+    client::PimdirClient,
     count::PimdirCountCommand,
     intent::{PimdirCancelCommand, PimdirReplyCommand},
     queue::PimdirQueueCommand,
@@ -39,14 +39,14 @@ pub enum PimdirCommand {
 }
 
 impl PimdirCommand {
-    pub fn execute(self, printer: &mut impl Printer, backend: PimdirBackend) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: PimdirClient) -> Result<()> {
         match self {
-            Self::Status(cmd) => cmd.execute(printer, backend),
-            Self::Queue(cmd) => cmd.execute(printer, backend),
-            Self::Reply(cmd) => cmd.execute(printer, backend),
-            Self::Cancel(cmd) => cmd.execute(printer, backend),
-            Self::Search(cmd) => cmd.execute(printer, backend),
-            Self::Count(cmd) => cmd.execute(printer, backend),
+            Self::Status(cmd) => cmd.execute(printer, client),
+            Self::Queue(cmd) => cmd.execute(printer, client),
+            Self::Reply(cmd) => cmd.execute(printer, client),
+            Self::Cancel(cmd) => cmd.execute(printer, client),
+            Self::Search(cmd) => cmd.execute(printer, client),
+            Self::Count(cmd) => cmd.execute(printer, client),
         }
     }
 }

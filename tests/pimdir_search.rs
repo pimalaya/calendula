@@ -11,6 +11,8 @@ use std::{
     io::Write,
     path::Path,
     process::{Command, Output, Stdio},
+    thread,
+    time::Duration,
 };
 
 use io_pimdir::{
@@ -21,7 +23,7 @@ use io_pimdir::{
     },
     collection::{PimdirCheckpoint, PimdirCollectionId, PimdirScope},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 /// One event `uid` at `start`, its summary naming the budget.
@@ -127,7 +129,7 @@ fn indexed(root: &Path) {
         if !report.busy {
             return;
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(10));
     }
     panic!("index.lock of {} stayed held", root.display());
 }
@@ -339,7 +341,7 @@ fn the_event_search_tool_lists_the_pimdir_order_names() {
     let search = search.unwrap_or_else(|| panic!("{response}"));
     let sort = &search["inputSchema"]["properties"]["sort"];
     let values = ["newest-first", "oldest-first", "title", "relevance"];
-    assert_eq!(sort["enum"], serde_json::json!(values), "{sort}");
+    assert_eq!(sort["enum"], json!(values), "{sort}");
 }
 
 /// A query holding a reserved form is refused `query-refused` naming

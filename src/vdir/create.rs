@@ -5,13 +5,12 @@
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use io_vdir::{collection::VdirCollection, path::VdirPath};
+use io_vdir::{client::VdirRun, collection::VdirCollection, path::is_dir_name};
 use pimalaya_cli::printer::Printer;
 
 use crate::{
-    error::calendar_duplicate,
     shared::receipt::IdReceipt,
-    vdir::client::{VdirClient, collection_dir, is_dir_name},
+    vdir::client::{VdirClient, error},
 };
 
 /// Create a vdir collection directory.
@@ -43,16 +42,14 @@ pub struct VdirCollectionCreateCommand {
 }
 
 impl VdirCollectionCreateCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: VdirClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, mut client: VdirClient) -> Result<()> {
         if !is_dir_name(&self.id) {
             bail!("Collection id `{}` is not one directory name", self.id);
         }
 
-        if collection_dir(client.root(), &self.id).is_some() {
-            return Err(calendar_duplicate(&self.id));
-        }
+        client.check_collection_absent(&self.id)?;
 
-        let path = VdirPath::new(client.root().as_str()).join(&self.id);
+        let path = client.session.root.join(&self.id);
         let collection = VdirCollection {
             path,
             display_name: self.display_name,
@@ -60,7 +57,10 @@ impl VdirCollectionCreateCommand {
             color: self.color,
         };
 
-        client.create_collection(collection)?;
+        client
+            .app
+            .vdir_collection_create(&collection)
+            .map_err(error)?;
 
         printer.out(IdReceipt {
             id: self.id,

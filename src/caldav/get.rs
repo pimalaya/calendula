@@ -7,12 +7,13 @@ use core::fmt;
 
 use anyhow::Result;
 use clap::Parser;
+use io_webdav::client::WebdavRun;
 use pimalaya_cli::printer::Printer;
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::{
-    caldav::client::{CaldavClient, item_refusal},
+    caldav::{client::CaldavClient, error::item_refusal},
     shared::item::{ItemContents, printable},
 };
 
@@ -32,9 +33,10 @@ pub struct CaldavGetCommand {
 }
 
 impl CaldavGetCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CaldavClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: CaldavClient) -> Result<()> {
         let body = client
-            .read_item(&self.calendar_id, &self.item_id)
+            .app
+            .caldav_item_read(client.session, &self.calendar_id, &self.item_id)
             .map_err(item_refusal)?;
 
         printer.out(CaldavGetOutput {

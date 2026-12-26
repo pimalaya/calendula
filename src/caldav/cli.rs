@@ -1,23 +1,28 @@
 //! # CalDAV CLI
 //!
 //! The `caldav` command family: one command per WebDAV and CalDAV method,
-//! each handed a connected [`CaldavClient`].
+//! each handed the session's [`CaldavClient`].
 
 use anyhow::Result;
 use clap::Subcommand;
 use pimalaya_cli::printer::Printer;
 
-use crate::caldav::{
-    client::{CaldavClient, check_calendar_id, check_item_id, check_new_calendar_id},
-    delete::CaldavDeleteCommand,
-    discover::CaldavDiscoverCommand,
-    get::CaldavGetCommand,
-    mkcalendar::CaldavMkcalendarCommand,
-    propfind::CaldavPropfindCommand,
-    proppatch::CaldavProppatchCommand,
-    put::CaldavPutCommand,
-    report::cli::CaldavReportCommand,
-    rmcol::CaldavRmcolCommand,
+use crate::{
+    caldav::{
+        check::{check_calendar_id, check_item_id, check_new_calendar_id},
+        client::CaldavClient,
+        delete::CaldavDeleteCommand,
+        discover::CaldavDiscoverCommand,
+        error,
+        get::CaldavGetCommand,
+        mkcalendar::CaldavMkcalendarCommand,
+        propfind::CaldavPropfindCommand,
+        proppatch::CaldavProppatchCommand,
+        put::CaldavPutCommand,
+        report::cli::CaldavReportCommand,
+        rmcol::CaldavRmcolCommand,
+    },
+    shared::refusal,
 };
 
 /// CalDAV-specific API.
@@ -56,18 +61,9 @@ impl CaldavCommand {
             Self::Mkcalendar(cmd) => check_new_calendar_id(&cmd.id),
             Self::Rmcol(cmd) => check_calendar_id(&cmd.calendar_id),
             Self::Report(cmd) => cmd.check(),
-            Self::Get(cmd) => {
-                check_calendar_id(&cmd.calendar_id)?;
-                check_item_id(&cmd.item_id)
-            }
-            Self::Put(cmd) => {
-                check_calendar_id(&cmd.calendar_id)?;
-                check_item_id(&cmd.item_id)
-            }
-            Self::Delete(cmd) => {
-                check_calendar_id(&cmd.calendar_id)?;
-                check_item_id(&cmd.item_id)
-            }
+            Self::Get(cmd) => check_item_id(&cmd.calendar_id, &cmd.item_id),
+            Self::Put(cmd) => check_item_id(&cmd.calendar_id, &cmd.item_id),
+            Self::Delete(cmd) => check_item_id(&cmd.calendar_id, &cmd.item_id),
         }
     }
 
@@ -84,7 +80,7 @@ impl CaldavCommand {
             Self::Delete(cmd) => cmd.execute(printer, client),
         };
 
-        crate::shared::refusal::print(printer, &[crate::caldav::client::refusal], result)
+        refusal::print(printer, &[error::refusal], result)
     }
 }
 

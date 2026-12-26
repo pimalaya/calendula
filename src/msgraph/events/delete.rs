@@ -4,6 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
+use io_msgraph::v1::client::MsgraphRun;
 use pimalaya_cli::printer::Printer;
 
 use crate::{
@@ -22,8 +23,11 @@ pub struct MsgraphEventDeleteCommand {
 }
 
 impl MsgraphEventDeleteCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: MsgraphClient) -> Result<()> {
-        client.event_delete(&self.event_id).map_err(event_refusal)?;
+    pub fn execute(self, printer: &mut impl Printer, client: MsgraphClient) -> Result<()> {
+        client
+            .app
+            .msgraph_event_delete(client.session, &self.event_id)
+            .map_err(event_refusal)?;
 
         printer.out(IdReceipt {
             id: self.event_id,

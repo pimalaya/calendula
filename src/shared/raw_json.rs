@@ -66,7 +66,7 @@ mod tests {
     use pimalaya_cli::error::{CommonCode, code_of};
     use serde_json::json;
 
-    use super::*;
+    use crate::shared::raw_json::*;
 
     /// A full URL off the API's origin is refused, coded `request-origin`,
     /// so the token stays with the provider, where it was sent wherever

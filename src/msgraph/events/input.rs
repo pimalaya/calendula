@@ -11,6 +11,9 @@ use std::{
 use anyhow::{Context, Result};
 use clap::Parser;
 use io_msgraph::v1::rest::users::events::MsgraphEvent;
+use pimalaya_cli::session;
+
+use crate::error::code::ErrorCode;
 
 /// Positional raw Graph-event JSON source for `create` / `update`.
 #[derive(Debug, Parser)]
@@ -27,7 +30,7 @@ impl EventJsonArg {
     /// else is the JSON itself.
     pub fn read(self) -> Result<MsgraphEvent> {
         let raw = if self.body == "-" {
-            pimalaya_cli::session::check_stdin(crate::error::ErrorCode::StdinTaken)?;
+            session::check_stdin(ErrorCode::StdinTaken)?;
             let mut buf = String::new();
             stdin()
                 .read_to_string(&mut buf)

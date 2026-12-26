@@ -26,23 +26,22 @@ use pimalaya_cli::{
 use pimalaya_config::toml::{ConfigMissingError, TomlConfig};
 
 #[cfg(feature = "caldav")]
-use crate::caldav::{
-    cli::CaldavCommand,
-    client::{build_caldav_client, caldav_config, unauthenticated},
-};
+use crate::caldav::{cli::CaldavCommand, client::CaldavClient, error::unauthenticated};
+#[cfg(raw)]
+use crate::client::{endpoint, opened};
 #[cfg(feature = "gcal")]
-use crate::gcal::{cli::GcalCommand, client::build_gcal_client};
+use crate::gcal::{cli::GcalCommand, client::GcalClient};
 #[cfg(feature = "msgraph")]
-use crate::msgraph::{cli::MsgraphCommand, client::build_msgraph_client};
+use crate::msgraph::{cli::MsgraphCommand, client::MsgraphClient};
 #[cfg(feature = "pimdir")]
-use crate::pimdir::{backend::PimdirBackend, cli::PimdirCommand};
+use crate::pimdir::{cli::PimdirCommand, client::PimdirClient};
 #[cfg(feature = "vdir")]
-use crate::vdir::{cli::VdirCommand, client::build_vdir_client};
+use crate::vdir::{cli::VdirCommand, client::VdirClient};
 use crate::{
     account::cli::AccountCommand,
     backend::{self, Backend},
     config::{AccountConfig, Config},
-    error::{self, ErrorCode},
+    error::{code::ErrorCode, report::code},
     json_schema,
     mcp::McpCommand,
     repl::ReplCommand,
@@ -171,46 +170,60 @@ impl Command {
     /// whoever prints it: the one-shot run, the REPL or the MCP server.
     pub fn execute(self, printer: &mut impl Printer, session: &mut Session) -> Result<()> {
         self.run(printer, session)
-            .map_err(|err| with_code(err, error::code))
+            .map_err(|err| with_code(err, code))
     }
 
     /// Runs the command, its failure as the backend gave it.
     fn run(self, printer: &mut impl Printer, session: &mut Session) -> Result<()> {
-        let account = session.account;
-        let (config_paths, account_name) = (account.config_paths, account.name);
+        let source = &session.source;
+        let (config_paths, account_name) = (source.config_paths, source.name);
 
         match self {
-            Self::Calendar(cmd) => session.run_unified(printer, |p, client| cmd.execute(p, client)),
+            Self::Calendar(cmd) => session.run_unified(|client| cmd.execute(printer, client)),
             Self::Event(cmd) => cmd.execute(printer, session),
 
             #[cfg(feature = "caldav")]
-            Self::Caldav(cmd) => {
-                let config = caldav_config(config_paths, account_name)?;
-                cmd.check()?;
-                build_caldav_client(&config)
-                    .and_then(|client| cmd.execute(printer, client))
-                    .map_err(|err| unauthenticated(err, &config.auth))
-            }
+            Self::Caldav(cmd) => session.run_raw(Backend::Caldav, cmd.check(), |client| {
+                let endpoint = endpoint!(client, Caldav)?;
+                let auth = endpoint.config.auth.clone();
+                let session = opened(endpoint)?;
+                let app = &mut client.app;
+                cmd.execute(printer, CaldavClient { app, session })
+                    .map_err(|err| unauthenticated(err, &auth))
+            }),
             #[cfg(feature = "msgraph")]
-            Self::Msgraph(cmd) => {
-                let client = build_msgraph_client(config_paths, account_name)?;
-                cmd.execute(printer, client)
-            }
+            Self::Msgraph(cmd) => session.run_raw(Backend::Msgraph, Ok(()), |client| {
+                let session = opened(endpoint!(client, Msgraph)?)?;
+                let app = &mut client.app;
+                cmd.execute(printer, MsgraphClient { app, session })
+            }),
             #[cfg(feature = "gcal")]
-            Self::Gcal(cmd) => {
-                let client = build_gcal_client(config_paths, account_name)?;
-                cmd.execute(printer, client)
-            }
+            Self::Gcal(cmd) => session.run_raw(Backend::Gcal, Ok(()), |client| {
+                let session = opened(endpoint!(client, Gcal)?)?;
+                let gcal = GcalClient {
+                    app: &mut client.app,
+                    session,
+                    name: &client.name,
+                    account: &client.account,
+                };
+                cmd.execute(printer, gcal)
+            }),
             #[cfg(feature = "pimdir")]
-            Self::Pimdir(cmd) => {
-                let backend = PimdirBackend::build(config_paths, account_name)?;
-                cmd.execute(printer, backend)
-            }
+            Self::Pimdir(cmd) => session.run_raw(Backend::Pimdir, Ok(()), |client| {
+                let session = opened(endpoint!(client, Pimdir)?)?;
+                let pimdir = PimdirClient {
+                    session,
+                    name: &client.name,
+                    account: &client.account,
+                };
+                cmd.execute(printer, pimdir)
+            }),
             #[cfg(feature = "vdir")]
-            Self::Vdir(cmd) => {
-                let client = build_vdir_client(config_paths, account_name)?;
-                cmd.execute(printer, client)
-            }
+            Self::Vdir(cmd) => session.run_raw(Backend::Vdir, Ok(()), |client| {
+                let session = opened(endpoint!(client, Vdir)?)?;
+                let app = &mut client.app;
+                cmd.execute(printer, VdirClient { app, session })
+            }),
 
             Self::Repl(cmd) => cmd.execute(&*printer, session),
             Self::Mcp(cmd) => {
@@ -219,14 +232,12 @@ impl Command {
                 match cmd.execute(session) {
                     Err(err) if err.is::<ConfigMissingError>() && is_wanted(&*printer) => Err(err),
                     result => {
-                        exit_on_failure::<ErrorCode, _>(
-                            result.map_err(|err| with_code(err, error::code)),
-                        );
+                        exit_on_failure::<ErrorCode, _>(result.map_err(|err| with_code(err, code)));
                         Ok(())
                     }
                 }
             }
-            Self::Account(cmd) => cmd.execute(printer, config_paths, account_name, account.backend),
+            Self::Account(cmd) => cmd.execute(printer, config_paths, account_name, session.backend),
             Self::Completion(cmd) => cmd.execute(printer, Cli::command()),
             Self::Manual(cmd) => cmd.execute(printer, Cli::command()),
             Self::JsonSchema(cmd) => cmd.execute(printer, json_schema::registry()),
@@ -351,7 +362,7 @@ mod tests {
         let paths = [absent_dir().join("config.toml")];
         let err = resolve_account(&paths, None).unwrap_err();
         let missing = err.downcast_ref::<ConfigMissingError>().unwrap();
-        assert_eq!(missing.path, paths[0]);
+        assert_eq!(missing.path, paths[0].to_string_lossy());
     }
 
     #[test]

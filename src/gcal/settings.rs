@@ -7,7 +7,7 @@ use std::fmt;
 
 use anyhow::Result;
 use clap::Parser;
-use io_gcal::v3::rest::settings::list::GcalSettingsListParams;
+use io_gcal::v3::rest::settings::list::GcalSettingListParams;
 use pimalaya_cli::{fields::Fields, printer::Printer, sanitize};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -28,7 +28,7 @@ pub struct GcalSettingsCommand;
 
 impl GcalSettingsCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: GcalClient) -> Result<()> {
-        let params = GcalSettingsListParams::default();
+        let params = GcalSettingListParams::default();
         let settings = client.raw_items(&["users", "me", "settings"], &params)?;
 
         printer.out(GcalSettingsOutput { settings })
@@ -66,7 +66,7 @@ impl fmt::Display for GcalSettingsOutput {
 mod tests {
     use serde_json::json;
 
-    use super::*;
+    use crate::gcal::settings::*;
 
     /// The settings print as Google sent them, `kind` and `etag` kept,
     /// the text one field each.

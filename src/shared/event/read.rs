@@ -8,22 +8,22 @@ use std::fmt;
 
 use anyhow::{Result, anyhow};
 use clap::Parser;
-use ical::component::IcalComponentKind;
+use io_pim::calendar::PimComponentKind;
 use log::warn;
 use pimalaya_cli::printer::Printer;
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::{
-    capability::Capability,
-    error::{event_missing, event_not_found},
+    client::Client,
+    error::{code::event_not_found, item::event_missing},
     shared::{
         arg::CalendarIdArg,
-        client::CalendarClient,
         event::{Event, ensure_event},
         item::{CalendarItem, CalendarItemQuery, ItemReadRow, printable},
     },
 };
+use io_pim::capability::PimCapability;
 
 /// Read a single event (its iCalendar).
 ///
@@ -74,17 +74,17 @@ pub struct EventReadCommand {
 }
 
 impl EventReadCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: &mut CalendarClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: &mut Client) -> Result<()> {
         let calendar_id = client.account.calendar_id(self.calendar.id)?;
 
         let item = match &self.uid {
             Some(uid) => {
-                client.require(&[Capability::EventList])?;
+                client.require(&[PimCapability::EventList])?;
                 read_uid(client, &calendar_id, uid)?
             }
             None => {
                 let event_id = self.event_id.as_deref().unwrap_or_default();
-                client.require(&[Capability::EventRead])?;
+                client.require(&[PimCapability::EventRead])?;
                 let item = client
                     .get_item(&calendar_id, event_id)
                     .map_err(|err| event_missing(err, event_id, &calendar_id))?;
@@ -115,9 +115,9 @@ impl EventReadCommand {
 /// refused `event-not-found` when none does. A calendar holding several,
 /// which one calendar object resource should not, reads the first listed
 /// and warns of the others.
-fn read_uid(client: &mut CalendarClient, calendar_id: &str, uid: &str) -> Result<CalendarItem> {
+fn read_uid(client: &mut Client, calendar_id: &str, uid: &str) -> Result<CalendarItem> {
     let query = CalendarItemQuery {
-        kind: Some(IcalComponentKind::VEvent),
+        kind: Some(PimComponentKind::Event),
         uid: Some(uid),
         ..Default::default()
     };

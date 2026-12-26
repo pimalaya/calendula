@@ -9,12 +9,10 @@ use pimalaya_cli::printer::Printer;
 
 use crate::{
     capability,
-    shared::{
-        calendar::{
-            create::CalendarCreateCommand, delete::CalendarDeleteCommand,
-            list::CalendarListCommand, update::CalendarUpdateCommand,
-        },
-        client::CalendarClient,
+    client::Client,
+    shared::calendar::{
+        create::CalendarCreateCommand, delete::CalendarDeleteCommand, list::CalendarListCommand,
+        update::CalendarUpdateCommand,
     },
 };
 
@@ -32,7 +30,7 @@ pub enum CalendarCommand {
 }
 
 impl CalendarCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: &mut CalendarClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: &mut Client) -> Result<()> {
         match self {
             Self::List(cmd) => cmd.execute(printer, client),
             Self::Create(cmd) => cmd.execute(printer, client),

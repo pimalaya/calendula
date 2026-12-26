@@ -7,10 +7,15 @@ use anyhow::Result;
 use clap::Subcommand;
 use pimalaya_cli::printer::Printer;
 
-use crate::msgraph::{
-    calendars::cli::MsgraphCalendarsCommand, client::MsgraphClient,
-    events::cli::MsgraphEventsCommand, profile::cli::MsgraphProfileCommand,
-    request::MsgraphRequestCommand,
+use crate::{
+    msgraph::{
+        calendars::cli::MsgraphCalendarsCommand,
+        client::{self, MsgraphClient},
+        events::cli::MsgraphEventsCommand,
+        profile::cli::MsgraphProfileCommand,
+        request::MsgraphRequestCommand,
+    },
+    shared::refusal,
 };
 
 /// Microsoft Graph-specific API.
@@ -40,58 +45,43 @@ impl MsgraphCommand {
             Self::Request(cmd) => cmd.execute(printer, client),
         };
 
-        crate::shared::refusal::print(printer, &[crate::msgraph::backend::refusal], result)
+        refusal::print(printer, &[client::refusal], result)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use anyhow::anyhow;
+    use io_msgraph::v1::send::{MsgraphApiError, MsgraphSendError};
     use pimalaya_cli::{error::PartialOutcome, printer::CapturePrinter};
+    use serde_json::json;
 
-    use crate::msgraph::{
-        backend::scripted::{answering, refusal},
-        cli::MsgraphCommand,
-        client::MsgraphClient,
-        request::MsgraphRequestCommand,
+    use crate::{
+        msgraph::{client::refusal, events::get::event_read},
+        shared::refusal::print,
     };
 
     /// A single read prints the event as Graph sent it, a property
     /// io-msgraph does not model kept.
     #[test]
     fn a_single_read_prints_what_graph_sent() {
-        let event = r#"{"id":"E1","subject":"Standup","transactionId":"t1"}"#;
-        let client = MsgraphClient::new(answering(&[(200, event)]).into_client());
-        let mut printer = CapturePrinter::default();
+        let event = json!({"id": "E1", "subject": "Standup", "transactionId": "t1"});
 
-        let command =
-            MsgraphCommand::Events(crate::msgraph::events::cli::MsgraphEventsCommand::Get(
-                crate::msgraph::events::get::MsgraphEventGetCommand {
-                    event_id: "E1".into(),
-                },
-            ));
-        command.execute(&mut printer, client).unwrap();
-
-        let output = printer.into_single().unwrap();
-        assert_eq!(
-            output,
-            serde_json::json!({"id": "E1", "subject": "Standup", "transactionId": "t1"})
-        );
+        let read = event_read(event.clone());
+        assert_eq!(serde_json::to_value(&read).unwrap(), event);
+        assert!(read.text.contains("Standup"), "{}", read.text);
     }
 
     /// COH-5: a request Graph refuses is the command's result, under
     /// `refusal`, coded as a failure would be, and exits 3.
     #[test]
     fn a_refused_request_is_the_result() {
-        let backend = answering(&[(403, &refusal("ErrorAccessDenied"))]);
-        let client = MsgraphClient::new(backend.into_client());
+        let body = br#"{"error":{"code":"ErrorAccessDenied","message":"Refused"}}"#;
+        let api = MsgraphApiError::parse(403, [], body);
+        let refused = Err(MsgraphSendError::Api(Box::new(api)).into());
         let mut printer = CapturePrinter::default();
 
-        let command = MsgraphCommand::Request(MsgraphRequestCommand {
-            method: "get".into(),
-            path: "me/calendars/nope".into(),
-            body: None,
-        });
-        let err = command.execute(&mut printer, client).unwrap_err();
+        let err = print(&mut printer, &[refusal], refused).unwrap_err();
 
         assert!(err.downcast_ref::<PartialOutcome>().is_some(), "{err}");
         let output = printer.into_single().unwrap();
@@ -99,5 +89,9 @@ mod tests {
         assert_eq!(output["refusal"]["reason"], "ErrorAccessDenied", "{output}");
         assert_eq!(output["refusal"]["message"], "Refused", "{output}");
         assert_eq!(output["refusal"]["code"], "permission-denied", "{output}");
+
+        let other = Err(anyhow!("lost"));
+        let err = print(&mut CapturePrinter::default(), &[refusal], other).unwrap_err();
+        assert!(err.downcast_ref::<PartialOutcome>().is_none(), "{err}");
     }
 }

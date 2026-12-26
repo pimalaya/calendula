@@ -8,15 +8,16 @@ use clap::Parser;
 use pimalaya_cli::printer::Printer;
 
 use crate::{
-    capability::Capability,
-    error::{self, ErrorCode, event_missing},
+    client::Client,
+    error::{code::ErrorCode, item::event_missing, report::code},
     shared::{
         arg::{CalendarIdArg, SendUpdatesArg},
-        client::CalendarClient,
         event::ensure_event,
+        item::CalendarItem,
         receipt::{Write, WriteReceipt},
     },
 };
+use io_pim::capability::PimCapability;
 
 /// Delete a single event.
 ///
@@ -51,13 +52,13 @@ pub struct EventDeleteCommand {
 }
 
 impl EventDeleteCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: &mut CalendarClient) -> Result<()> {
-        let mut capabilities = vec![Capability::EventDelete];
+    pub fn execute(self, printer: &mut impl Printer, client: &mut Client) -> Result<()> {
+        let mut capabilities = vec![PimCapability::EventDelete];
         if self.if_match.is_some() {
-            capabilities.push(Capability::EventDeleteIfMatch);
+            capabilities.push(PimCapability::EventDeleteIfMatch);
         }
         if self.send_updates.send_updates.is_some() {
-            capabilities.push(Capability::SchedulingSendUpdates);
+            capabilities.push(PimCapability::EventUpdateSendUpdates);
         }
         client.require(&capabilities)?;
 
@@ -87,68 +88,81 @@ impl EventDeleteCommand {
 /// read answering `event-not-found` is a miss, never looked for as a `UID`,
 /// which `event read --uid` reads by; any other failure of the read (a
 /// refusal, a dropped connection) fails the command with its code.
-pub fn check(client: &mut CalendarClient, calendar_id: &str, event_id: &str) -> Result<()> {
-    let err = match client.get_item(calendar_id, event_id) {
+pub fn check(client: &mut Client, calendar_id: &str, event_id: &str) -> Result<()> {
+    checked(
+        client.get_item(calendar_id, event_id),
+        calendar_id,
+        event_id,
+    )
+}
+
+/// What the lookup `read` of `event_id` in `calendar_id` makes of the
+/// command, as [`check`] reads it: a miss is `event-not-found`, never
+/// looked for as a `UID`, a body not local passes, any other failure
+/// fails the command with its code.
+fn checked(read: Result<CalendarItem>, calendar_id: &str, event_id: &str) -> Result<()> {
+    let err = match read {
         Ok(item) => return ensure_event(&item.contents, event_id, calendar_id),
         Err(err) => err,
     };
 
-    match error::code(&err) {
+    match code(&err) {
         Some(ErrorCode::BodyPending) => Ok(()),
         Some(ErrorCode::EventNotFound) => Err(event_missing(err, event_id, calendar_id)),
         _ => Err(err),
     }
 }
 
-#[cfg(all(test, feature = "msgraph"))]
-mod msgraph_tests {
+#[cfg(test)]
+mod tests {
+    use anyhow::Error;
+    use io_pim::error::{PimError, PimErrorCode};
     use pimalaya_cli::error::{ErrorReport, with_code};
 
     use crate::{
-        error::{self, ErrorCode},
-        msgraph::backend::scripted::{answering, refusal, requests},
-        shared::{client::CalendarClient, event::delete::check},
+        error::{code::ErrorCode, pim, report::code},
+        shared::event::delete::checked,
     };
 
+    /// The failure of the read of `E1` in `cal`, refused with `source` and
+    /// coded `code`, as a binding gives it.
+    fn lookup(code: PimErrorCode, source: &str) -> Error {
+        let mut err = PimError::new(code, "Read item `E1` from calendar `cal`");
+        err.sources.push(String::from(source));
+        pim::report(err)
+    }
+
     /// A lookup the server refuses fails the command with the refusal's
-    /// code, in its failure object too, and lists nothing: a 403 is no
-    /// missing id.
+    /// code, in its failure object too: a 403 is no missing id.
     #[test]
     fn a_refused_lookup_fails_coded_and_lists_nothing() {
-        let denied = refusal("ErrorAccessDenied");
-        let mut client = CalendarClient::over_msgraph(answering(&[(403, &denied)]));
+        let err = checked(
+            Err(lookup(PimErrorCode::PermissionDenied, "HTTP 403")),
+            "cal",
+            "E1",
+        )
+        .unwrap_err();
 
-        let err = check(&mut client, "cal", "E1").unwrap_err();
-        let report = ErrorReport::<ErrorCode>::from(with_code(err, error::code));
+        let report = ErrorReport::<ErrorCode>::from(with_code(err, code));
         let json = serde_json::to_value(report).unwrap();
         assert_eq!(json["code"], "permission-denied", "{json}");
         assert_eq!(
             json["error"], "Read item `E1` from calendar `cal`",
             "{json}"
         );
-
-        let mut backend = client.into_msgraph();
-        let sent = requests(&mut backend);
-        assert_eq!(sent.len(), 1, "{sent:?}");
-        assert!(sent[0].starts_with("GET "), "{sent:?}");
     }
 
     /// A lookup answered 404 is `event-not-found`, pointing at `event
-    /// search`, and lists nothing: a UID is no id.
+    /// search`: a UID is no id.
     #[test]
     fn a_missing_id_is_not_found_and_lists_nothing() {
-        let missing = refusal("ErrorItemNotFound");
-        let backend = answering(&[(404, &missing), (200, r#"{"value":[]}"#)]);
-        let mut client = CalendarClient::over_msgraph(backend);
+        let read = Err(lookup(PimErrorCode::EventNotFound, "HTTP 404"));
+        let err = checked(read, "cal", "abc@example.org").unwrap_err();
 
-        let err = check(&mut client, "cal", "abc@example.org").unwrap_err();
-        assert_eq!(error::code(&err), Some(ErrorCode::EventNotFound), "{err:#}");
+        assert_eq!(code(&err), Some(ErrorCode::EventNotFound), "{err:#}");
         assert!(
             err.to_string().contains("`event read --uid <UID>`"),
             "{err}"
         );
-
-        let mut backend = client.into_msgraph();
-        assert_eq!(requests(&mut backend).len(), 1);
     }
 }

@@ -1,7 +1,8 @@
 //! # Unified API
 //!
-//! The cross-protocol surface: calendula's own types, the dispatcher over
-//! the backends, and the command families built on them.
+//! The cross-protocol surface: calendula's own types, what a unified
+//! command runs on the session's client ([`run`]), and the command
+//! families built on them.
 //!
 //! The surface is the union of what the backends serve, each command
 //! requiring the capabilities it reaches before anything connects; an
@@ -11,7 +12,6 @@
 pub mod arg;
 pub mod build;
 pub mod calendar;
-pub mod client;
 pub mod composer;
 pub mod event;
 pub mod ical;
@@ -21,4 +21,5 @@ pub mod raw_json;
 pub mod receipt;
 #[cfg(any(feature = "caldav", feature = "gcal", feature = "msgraph"))]
 pub mod refusal;
+pub mod run;
 pub mod uuid;

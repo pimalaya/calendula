@@ -11,7 +11,7 @@
 //! asks the sync engine for a meeting it creates itself, which is not
 //! writing one.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, mem};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
@@ -1318,7 +1318,7 @@ fn strip_mailto(value: &str) -> &str {
 /// lands after its last property, ahead of any nested component, as RFC
 /// 5545 orders a component's body.
 fn replace(component: &mut IcalCst<'_>, dropped: &[IcalPropName<'static>], mut lines: Lines) {
-    let items = std::mem::take(&mut component.items);
+    let items = mem::take(&mut component.items);
     let mut kept = Vec::with_capacity(items.len());
 
     for item in items {
@@ -1448,7 +1448,7 @@ mod tests {
 
     use jiff::Timestamp;
 
-    use super::{EventFieldsArgs, EventMethodArg, revise, set_method};
+    use crate::shared::event::fields::{EventFieldsArgs, EventMethodArg, revise, set_method};
     use crate::shared::ical::{blank_event, ensure_valid};
 
     #[derive(Parser)]

@@ -14,6 +14,7 @@ pub mod delete;
 pub mod list;
 pub mod update;
 
+use io_pim::collection::PimCollection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +40,18 @@ pub struct Calendar {
     /// STORAGE §14); `false` where the backend does not say.
     #[serde(default)]
     pub default: bool,
+}
+
+impl From<PimCollection> for Calendar {
+    fn from(collection: PimCollection) -> Self {
+        Self {
+            id: collection.id,
+            name: collection.name,
+            description: collection.description,
+            color: collection.color,
+            default: collection.default,
+        }
+    }
 }
 
 /// A partial update applied to a [`Calendar`].

@@ -20,6 +20,7 @@ use io_pimdir::{
     collection::{PimdirCheckpoint, PimdirCollectionId, PimdirScope},
     property::LABEL,
 };
+use rusqlite::Connection;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -223,7 +224,7 @@ fn a_malformed_queue_row_fails_no_listing() {
 
     let queued = EVENT.replace("standup@", "queued@");
     json(home, &["event", "add", "-k", "b", &queued], 0);
-    let db = rusqlite::Connection::open(root.join("pimdir.db")).unwrap();
+    let db = Connection::open(root.join("pimdir.db")).unwrap();
     let sql = "UPDATE queue SET payload = replace(payload, '\"v\":1', '\"w\":1')";
     assert_eq!(db.execute(sql, []).unwrap(), 1);
     drop(db);

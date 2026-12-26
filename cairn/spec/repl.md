@@ -6,13 +6,13 @@ status: current
 
 # REPL
 
-`calendula repl` keeps one process alive for one account and runs the CLI's own commands over its stdin, so the unified client connects once for the session rather than once per command. Every command, one-shot or not, runs over a session (src/session.rs). The loop is pimalaya-cli's shared REPL (pimalaya-cli cairn/spec/repl.md), calendula adding `--backend` to the flags a session fixes and its own refusals.
+`calendula repl` keeps one process alive for one account and runs the CLI's own commands over its stdin, so each backend connects once for the unified commands and once for the raw ones rather than once per command. Every command, one-shot or not, runs over a session (src/session.rs). The loop is pimalaya-cli's shared REPL (pimalaya-cli cairn/spec/repl.md), calendula adding `--backend` to the flags a session fixes and its own refusals.
 
 ### Requirement: A session runs the CLI over one account
 `calendula repl` SHALL start a session bound to one account, its configuration and one `--backend`, and run pimalaya-cli's shared REPL loop over it: read one command per stdin line, split as a shell splits it, a blank line or a line whose first word starts a `#` comment skipped, parse it with the one-shot grammar plus `--json`, subcommand names inferred from a unique prefix, and run it, until `quit`, `exit` or EOF. A line whose quote is not closed, a line that is not UTF-8, a parse error or a command error SHALL be printed, on stdout as the failure object when piped, a parse error's coded `usage-invalid`, and the loop SHALL continue. A missing configuration or account SHALL fail the session before its first line.
 
 ### Requirement: A session connects once
-Every command SHALL run over a session holding the unified client, built the first time a unified command needs it and kept for the commands after it. A command that fails SHALL drop the client it ran on, so the next command builds it again; the failed command SHALL NOT be retried. The protocol-specific commands SHALL build their own client each time. A one-shot run SHALL use a fresh session for its single command.
+Every command SHALL run over a session holding the account, its secrets and two clients, the unified commands' and the raw ones', each built the first time a command needs it and kept for the commands after it. A command that fails SHALL forget them as "A session keeps its connections and drops them on a failure" (backends) says, so the next command loads and connects again; the failed command SHALL NOT be retried. A one-shot run SHALL use a fresh session for its single command.
 
 ### Requirement: A session refuses what cannot finish inside it
 Inside a session, `repl` and `mcp` SHALL be refused by pimalaya-cli's loop before calendula runs anything, with `Cannot start a session inside a session`, coded `usage-invalid`, and the composer (`-i`, with or without `--composer`, on `event build`, `event add` and `event update`) SHALL be refused by name, its editor needing the terminal the session reads its commands from. The session SHALL go on after each.

@@ -7,16 +7,17 @@ use std::fmt;
 
 use anyhow::Result;
 use clap::Parser;
-use io_webdav::rfc6578::sync_collection::{
-    WebdavSyncChange, WebdavSyncCollectionOptions, WebdavSyncDelta,
+use io_webdav::{
+    client::WebdavRun,
+    rfc6578::sync_collection::{WebdavSyncChange, WebdavSyncCollectionOptions, WebdavSyncDelta},
 };
 use pimalaya_cli::{columns::Columns, error::ItemErrors, printer::Printer, sanitize};
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::{
-    caldav::{backend::unreadable_row, client::CaldavClient},
-    error::{ItemError, partial_when},
+    caldav::{client::CaldavClient, error::unreadable_row},
+    error::item::{ItemError, partial_when},
 };
 
 /// Report the changes since a sync token (RFC 6578).
@@ -48,11 +49,16 @@ pub struct CaldavReportSyncCommand {
 }
 
 impl CaldavReportSyncCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CaldavClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: CaldavClient) -> Result<()> {
         let opts = WebdavSyncCollectionOptions {
             fallback: self.fallback,
         };
-        let delta = client.sync_items(&self.calendar_id, self.sync_token.as_deref(), opts)?;
+        let delta = client.app.caldav_item_sync(
+            client.session,
+            &self.calendar_id,
+            self.sync_token.as_deref(),
+            opts,
+        )?;
         let output = CaldavReportSyncOutput::new(delta);
 
         printer.out(&output)?;
@@ -156,102 +162,44 @@ impl fmt::Display for CaldavReportSyncOutput {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fmt,
-        io::{Cursor, Read, Result as IoResult, Write},
+    use io_webdav::{
+        rfc4918::typed::WebdavUnreadableEntry,
+        rfc6578::sync_collection::{WebdavSyncChange, WebdavSyncDelta},
     };
+    use pimalaya_cli::error::PartialOutcome;
+    use serde_json::{json, to_value};
 
-    use anyhow::Result;
-    use io_webdav::{client::WebdavClientStd, rfc4918::WebdavAuth};
-    use pimalaya_cli::{error::PartialOutcome, output::Bytes, printer::Printer};
-    use serde::Serialize;
-    use serde_json::{Value, json};
-    use url::Url;
-
-    use super::CaldavReportSyncCommand;
-    use crate::caldav::client::CaldavClient;
-
-    /// A server answering one canned HTTP response, whatever it is sent.
-    struct Canned(Cursor<Vec<u8>>);
-
-    impl Read for Canned {
-        fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
-            self.0.read(buf)
-        }
-    }
-
-    impl Write for Canned {
-        fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> IoResult<()> {
-            Ok(())
-        }
-    }
-
-    /// A printer keeping what it was handed, as JSON.
-    #[derive(Default)]
-    struct Capture(Vec<Value>);
-
-    impl Printer for Capture {
-        fn out<T: fmt::Display + Serialize>(&mut self, data: T) -> Result<()> {
-            self.0.push(serde_json::to_value(data)?);
-            Ok(())
-        }
-
-        fn event<T: fmt::Display + Serialize>(&mut self, _event: T) -> Result<()> {
-            Ok(())
-        }
-
-        fn out_bytes(&mut self, _bytes: Bytes) -> Result<()> {
-            Ok(())
-        }
-
-        fn is_json(&self) -> bool {
-            true
-        }
-    }
-
-    /// A `sync-collection` answer: `e1.ics` changed, `e2.ics` refused 403,
-    /// `e3.ics` removed.
-    const DELTA: &str = r#"<?xml version="1.0"?>
-<d:multistatus xmlns:d="DAV:">
-  <d:response><d:href>/calendars/me/cal/e1.ics</d:href><d:propstat><d:prop><d:getetag>"1"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
-  <d:response><d:href>/calendars/me/cal/e2.ics</d:href><d:status>HTTP/1.1 403 Forbidden</d:status></d:response>
-  <d:response><d:href>/calendars/me/cal/e3.ics</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>
-  <d:sync-token>https://dav.example.org/sync/2</d:sync-token>
-</d:multistatus>"#;
+    use crate::{caldav::report::sync::CaldavReportSyncOutput, error::item::partial_when};
 
     /// A member the server answered with an error is neither changed nor
     /// vanished: it is an `errors` entry coded from its status, and the
     /// command exits 3, so a diff of the listing infers no removal.
     #[test]
     fn a_member_the_server_refused_is_an_error_and_exits_3() {
-        let response = format!(
-            "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\n\
-             Content-Length: {}\r\n\r\n{DELTA}",
-            DELTA.len()
-        );
-        let home = Url::parse("https://dav.example.org/calendars/me/").unwrap();
-        let stream = Canned(Cursor::new(response.into_bytes()));
-        let mut inner = WebdavClientStd::new(stream, WebdavAuth::None, home.clone());
-        inner.calendar_home_set = Some(home);
-
-        let command = CaldavReportSyncCommand {
-            calendar_id: String::from("cal"),
-            sync_token: None,
-            fallback: false,
+        let delta = WebdavSyncDelta {
+            changed: vec![WebdavSyncChange {
+                href: String::from("/calendars/me/cal/e1.ics"),
+                etag: Some(String::from("1")),
+            }],
+            vanished: vec![String::from("/calendars/me/cal/e3.ics")],
+            sync_token: Some(String::from("https://dav.example.org/sync/2")),
+            truncated: false,
+            unreadable: vec![WebdavUnreadableEntry {
+                id: String::from("e2.ics"),
+                href: String::from("/calendars/me/cal/e2.ics"),
+                status: Some(403),
+                failures: Vec::new(),
+            }],
         };
-        let mut printer = Capture::default();
-        let err = command
-            .execute(&mut printer, CaldavClient::new(inner))
-            .unwrap_err();
+
+        let output = CaldavReportSyncOutput::new(delta);
+        let err = partial_when(&output.errors).unwrap_err();
         assert!(err.downcast_ref::<PartialOutcome>().is_some(), "{err:#}");
 
-        let output = printer.0.remove(0);
+        let output = to_value(output).unwrap();
         assert_eq!(output["changed"][0]["href"], "/calendars/me/cal/e1.ics");
         assert_eq!(output["vanished"], json!(["/calendars/me/cal/e3.ics"]));
+        assert_eq!(output["syncToken"], "https://dav.example.org/sync/2");
         assert_eq!(
             output["errors"],
             json!([{

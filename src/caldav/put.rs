@@ -7,12 +7,13 @@ use core::fmt;
 
 use anyhow::Result;
 use clap::Parser;
+use io_webdav::client::WebdavRun;
 use pimalaya_cli::{printer::Printer, sanitize};
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::{
-    caldav::client::{CaldavClient, item_refusal},
+    caldav::{client::CaldavClient, error::item_refusal},
     shared::ical::read_source,
 };
 
@@ -45,15 +46,22 @@ pub struct CaldavPutCommand {
 }
 
 impl CaldavPutCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CaldavClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: CaldavClient) -> Result<()> {
         let contents = read_source(&self.ical)?;
 
         let (id, etag) = if self.if_none_match.is_some() {
-            let created = client.create_item(&self.calendar_id, &self.item_id, contents)?;
+            let created = client.app.caldav_item_create(
+                client.session,
+                &self.calendar_id,
+                &self.item_id,
+                contents,
+            )?;
             (created.id, created.etag)
         } else {
             let updated = client
-                .update_item(
+                .app
+                .caldav_item_update(
+                    client.session,
                     &self.calendar_id,
                     &self.item_id,
                     contents,

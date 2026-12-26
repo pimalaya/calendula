@@ -34,7 +34,7 @@ pub fn uuid_v4() -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::uuid_v4;
+    use crate::shared::uuid::uuid_v4;
 
     #[test]
     fn a_minted_uuid_has_the_canonical_shape() {

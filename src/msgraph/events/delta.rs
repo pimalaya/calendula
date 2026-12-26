@@ -8,7 +8,9 @@ use core::fmt;
 use anyhow::{Result, bail};
 use chrono::NaiveDate;
 use clap::Parser;
-use io_msgraph::v1::rest::users::events::delta::MsgraphEventDelta;
+use io_msgraph::v1::{
+    client::MsgraphRun, page::MsgraphPage, rest::users::events::delta::MsgraphEventDelta,
+};
 use pimalaya_cli::{
     clap::args::PageTokenArg,
     fields::Fields,
@@ -77,11 +79,13 @@ pub struct MsgraphEventDeltaCommand {
 }
 
 impl MsgraphEventDeltaCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: MsgraphClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: MsgraphClient) -> Result<()> {
         let link = self.page_token.token.as_ref().or(self.delta_link.as_ref());
 
         let page = match (link, self.from, self.to) {
-            (Some(link), _, _) => client.events_delta_from_link(link)?,
+            (Some(link), _, _) => client
+                .app
+                .msgraph_event_delta_from_link(client.session, link)?,
             (None, Some(from), Some(to)) => {
                 if to < from {
                     bail!("Invalid time range: `--to` {to} is before `--from` {from}");
@@ -92,18 +96,15 @@ impl MsgraphEventDeltaCommand {
                 let end = format!("{}T00:00:00Z", end.format("%Y-%m-%d"));
 
                 client
-                    .events_delta(self.calendar.as_deref(), &start, &end)
+                    .app
+                    .msgraph_event_delta(client.session, self.calendar.as_deref(), &start, &end)
                     .map_err(calendar_refusal)?
             }
             _ => bail!("Give `--from` and `--to`, a `--delta-link` or a `--page-token`"),
         }
         .response;
 
-        printer.out(MsgraphEventDeltaOutput {
-            events: page.value,
-            next_page: page.next_link,
-            delta_link: page.delta_link,
-        })
+        printer.out(MsgraphEventDeltaOutput::from(page))
     }
 }
 
@@ -122,6 +123,18 @@ pub struct MsgraphEventDeltaOutput {
     /// The link opening the next round, when the round ended here.
     #[serde(rename = "@odata.deltaLink", skip_serializing_if = "Option::is_none")]
     pub delta_link: Option<String>,
+}
+
+impl From<MsgraphPage<MsgraphEventDelta>> for MsgraphEventDeltaOutput {
+    /// The page Graph answered, its `@odata.nextLink` as `nextPage`, the
+    /// round's `@odata.deltaLink` kept raw on its last page.
+    fn from(page: MsgraphPage<MsgraphEventDelta>) -> Self {
+        Self {
+            events: page.value,
+            next_page: page.next_link,
+            delta_link: page.delta_link,
+        }
+    }
 }
 
 impl fmt::Display for MsgraphEventDeltaOutput {

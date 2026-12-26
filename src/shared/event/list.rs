@@ -8,7 +8,7 @@ use std::fmt;
 use anyhow::Result;
 use chrono::NaiveDate;
 use clap::Parser;
-use ical::component::IcalComponentKind;
+use io_pim::calendar::PimComponentKind;
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use pimalaya_cli::{
     clap::args::PageTokenArg,
@@ -20,15 +20,18 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::{
-    capability::Capability,
-    error::{self, ItemError},
+    client::Client,
+    error::{
+        code::page_token_invalid,
+        item::{ItemError, partial_when},
+    },
     shared::{
         arg::CalendarIdArg,
-        client::CalendarClient,
         event::Event,
         item::{CalendarItemQuery, CalendarTimeRange},
     },
 };
+use io_pim::capability::PimCapability;
 
 /// List the events of a calendar.
 ///
@@ -96,14 +99,14 @@ pub struct EventListCommand {
 }
 
 impl EventListCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: &mut CalendarClient) -> Result<()> {
-        client.require(&[Capability::EventList])?;
+    pub fn execute(self, printer: &mut impl Printer, client: &mut Client) -> Result<()> {
+        client.require(&[PimCapability::EventList])?;
 
         let page = match &self.page_token.token {
             Some(token) => Some(
                 token
                     .parse::<u32>()
-                    .map_err(|_| error::page_token_invalid(token))?,
+                    .map_err(|_| page_token_invalid(token))?,
             ),
             None => self.page,
         };
@@ -124,7 +127,7 @@ impl EventListCommand {
 
         let query = CalendarItemQuery {
             range: range.as_ref(),
-            kind: Some(IcalComponentKind::VEvent),
+            kind: Some(PimComponentKind::Event),
             ..Default::default()
         };
         let (events, count, more, errors) = match &range {
@@ -141,10 +144,11 @@ impl EventListCommand {
             }
             None => {
                 let listed = client.list_items(&calendar_id, page, page_size, query)?;
+                let held = unread_held(client, &listed.errors);
                 let mut errors = listed.errors;
-                let (events, count) =
+                let (events, read) =
                     Event::read_all(&listed.items, &mut errors, Event::try_project);
-                (events, count, listed.more, errors)
+                (events, read + held, listed.more, errors)
             }
         };
 
@@ -167,7 +171,17 @@ impl EventListCommand {
         };
 
         printer.out(&output)?;
-        error::partial_when(&output.errors)
+        partial_when(&output.errors)
+    }
+}
+
+/// How many items of a page the backend listed without reading them, given
+/// by their `errors`: a pimdir store holds such an item, which counts on
+/// the page as the read ones do.
+fn unread_held(client: &Client, errors: &[ItemError]) -> usize {
+    match client.queues_writes() {
+        true => errors.len(),
+        false => 0,
     }
 }
 
@@ -295,7 +309,7 @@ mod tests {
     use pimalaya_cli::listing::{Listing, ListingPage};
 
     use crate::{
-        error::ItemError,
+        error::item::ItemError,
         shared::{
             event::{
                 Event,

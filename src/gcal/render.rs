@@ -125,7 +125,7 @@ pub fn rfc3339(stamp: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::gcal::render::*;
 
     #[test]
     fn every_role_round_trips_through_its_wire_spelling() {

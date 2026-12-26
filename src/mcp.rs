@@ -24,12 +24,13 @@ use pimalaya_cli::{
 use serde_json::{Value, json};
 
 use crate::{
+    backend::Backend,
     capability,
-    cli::{Cli, Command, resolve_account},
-    error::ErrorCode,
+    cli::{Cli, Command},
+    client::Client,
+    error::code::ErrorCode,
     json_schema,
     session::Session,
-    shared::client::CalendarClient,
 };
 
 /// What the server tells the agent at initialization.
@@ -145,14 +146,8 @@ impl McpCommand {
     /// Serves JSON-RPC requests off stdin until EOF, answering each on
     /// stdout.
     pub fn execute(self, session: &mut Session) -> Result<()> {
-        let account = session.account;
-
-        // NOTE: resolved once up front, so a missing configuration or
-        // account fails the server rather than its first call, and the
-        // tools listed are the ones the account's backend serves.
-        let (config, name, account_config) = resolve_account(account.config_paths, account.name)?;
-        let client = CalendarClient::new(config, name, account_config, account.backend)?;
-        let backend = client.backend_name();
+        let client = Client::unified(session.source.load()?, session.backend)?;
+        let backend = client.backend;
         session.unified = Some(client);
 
         PATHS_CLOSED.store(true, Ordering::Relaxed);
@@ -239,7 +234,7 @@ impl McpToolSpec {
     ///
     /// With a backend, a tool it does not serve at all is left out, as
     /// the capability tables know without connecting.
-    fn all(allow_write: bool, allow_send: bool, backend: Option<&str>) -> Vec<Self> {
+    fn all(allow_write: bool, allow_send: bool, backend: Option<Backend>) -> Vec<Self> {
         let mut cli = Cli::command();
         cli.build();
 

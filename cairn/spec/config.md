@@ -55,7 +55,7 @@ calendula SHALL NOT write a configuration file: the user writes it, from the doc
 The top-level options SHALL be folded under the selected account, the account's own values overriding them field by field. A value set once at the top therefore applies everywhere it is not overridden.
 
 ### Requirement: Unknown fields
-Every block of the configuration, the top-level and account blocks included, SHALL set `deny_unknown_fields`, so a key calendula does not know fails the load naming it, a typo reported rather than ignored. The block of a backend the build leaves out SHALL load unread, so one file serves every build, and a command reaching it SHALL fail with `backend-not-built` (see "Backend selection order" in backends). The account `proxy` of a build with no network backend SHALL load unread too. A table or a key calendula no longer reads (`todo`, `journal`, `table`, the top-level `account`, `calendar.list`, `event.list.table`, `event.list.table`, `caldav.discover`, `vdir.home-dir`) SHALL fail the same way, with no sentence of its own.
+Every block of the configuration, the top-level and account blocks included, SHALL set `deny_unknown_fields`, so a key calendula does not know fails the load naming it, a typo reported rather than ignored. The block of a backend the build leaves out SHALL load unread, so one file serves every build, and a command reaching it SHALL fail with `backend-not-built` (see "Backend selection order" in backends). The account's `tls` and `proxy` tables SHALL be read by every build, one with no network backend included, so every build refuses a malformed one alike. A table or a key calendula no longer reads (`todo`, `journal`, `table`, the top-level `account`, `calendar.list`, `event.list.table`, `event.list.table`, `caldav.discover`, `vdir.home-dir`) SHALL fail the same way, with no sentence of its own.
 
 #### Scenario: A typo in an account
 - GIVEN `[accounts.a]` holding `defualt = true`
@@ -93,9 +93,19 @@ Every network backend block SHALL take a `tls` table spelled as pimalaya-config'
 - THEN that backend runs native-tls trusting `/dav.pem` and presenting the account's client certificate, and every other network backend of the account native-tls trusting `/ca.pem`
 
 ### Requirement: A proxy is set per account and per backend
-An account's `proxy` SHALL apply to every network backend of that account (CalDAV, JMAP, Google Calendar, Microsoft Graph) whose own block names no `proxy`, and a backend's own `proxy` SHALL win over it. With neither, the connection SHALL read the `all_proxy` and `https_proxy` environment variables, honouring `no_proxy`.
+An account's `proxy` SHALL apply to every network backend of that account (CalDAV, JMAP, Google Calendar, Microsoft Graph) whose own block names no `proxy`, and a backend's own `proxy` SHALL win over it. With neither, the connection SHALL read the first variable set among `all_proxy`, `ALL_PROXY`, `https_proxy` and `HTTPS_PROXY`, an empty one counting as unset, honouring `no_proxy`; a first variable whose value is no proxy URL SHALL fail the connection, naming the variable and never its credentials, rather than fall through to the next variable or to a direct connection.
 
-`proxy.url` SHALL take `socks5://`, `socks5h://` or `http://`. `proxy.username` and `proxy.password` SHALL override the URL's user info, the password being a secret like any credential; a password without a username SHALL be rejected.
+`proxy.url` SHALL take `socks5://`, `socks5h://` or `http://`. An `https://` URL SHALL be refused, in `proxy.url` and in the environment alike, saying that TLS to the proxy is not supported: taking it as plain HTTP would send credentials believed encrypted in clear. A port the URL names SHALL be the port reached. The user info of the URL SHALL be percent-decoded before it authenticates, and credentials that could never authenticate (a SOCKS5 username or password outside 1 to 255 bytes, a missing password included; an HTTP username holding a colon) SHALL fail. `proxy.username` and `proxy.password` SHALL override the URL's user info, the password being a secret like any credential; a password without a username SHALL be rejected. The URL SHALL be checked first, a refused one failing with its reason as the error itself, and the password SHALL be resolved only beside a username, so no secret command runs for a refused table.
+
+#### Scenario: An https proxy
+- GIVEN `proxy.url = "https://proxy.corp:3128"`
+- WHEN `calendula --json account check` runs on an account with a network backend
+- THEN that backend's row reads `"ok": false`, its error saying a proxy speaking plain HTTP is named `http://`, and nothing is connected
+
+#### Scenario: A mistyped proxy variable
+- GIVEN `all_proxy=htp://proxy.corp:3128` and an account naming no `proxy`
+- WHEN a command connects
+- THEN it fails naming `all_proxy`, and no direct connection is opened
 
 ### Requirement: Credentials nest under `auth`
 Every backend that authenticates SHALL carry its credentials under an `auth` sub-block, so the same concept is spelled the same way across the Pimalaya CLIs: `caldav.auth.basic.password`, `gcal.auth.token`, as cardamum spells `people.auth.token` and `msgraph.auth.token`.
@@ -104,6 +114,8 @@ A backend accepting exactly one kind SHALL still nest, as a struct rather than a
 
 ### Requirement: A CalDAV server may ask for no credentials
 `caldav.auth` SHALL carry a credential-less variant alongside Basic and Bearer, spelled `auth = "none"`, which emits no `Authorization` header, and SHALL be optional, a block naming none reading as `auth = "none"`: a server asking for no credential (Radicale with `auth = none`, a server behind a VPN or an authenticating reverse proxy) needs no key for it, as cardamum and carillon read their DAV blocks.
+
+A Basic `username` holding a colon, which the `user:password` pair cannot carry (RFC 7617 §2), SHALL be refused before anything connects, "Cannot authenticate to CalDAV with Basic" above io-http's reason.
 
 A server answering a request 401 to a block sending no credential SHALL fail with a message saying so, "CalDAV server answered 401: it asks for credentials, and the account configures no `auth`", above io-webdav's `WebDAV server returned HTTP 401`, on every command reaching CalDAV (the unified ones, the `caldav` namespace and `account check`), its code unchanged (`null`). A block naming a credential the server refuses fails as before, without the sentence.
 
@@ -124,9 +136,9 @@ An account MAY carry a `jmap` block with `server`, `tls`, `alpn`, `proxy` and `a
 The Calendar API lives at one fixed base URL, so the `gcal` block SHALL name no server and offer no discovery route: a bearer token and a TLS profile are the whole block.
 
 ### Requirement: Paths are shell-expanded
-Every configured filesystem path SHALL be shell-expanded by the deserializer that reads it, so `~` and environment variables both work and no call site can forget. A path used raw would resolve against the working directory, which for a store root silently creates an empty one.
+Every configured filesystem path SHALL be shell-expanded by the loader as the configuration is read, pimalaya-config's `shell::expanded` marking the field and the loader reading the variables it names through `EnvGet`, so `~` and environment variables both work and no call site can forget. A field read any other way stays as written. A path used raw would resolve against the working directory, which for a store root silently creates an empty one.
 
-`vdir.root`, `pimdir.root`, `tls.cert`, `tls.client.cert` and `tls.client.key` are the paths concerned; the optional one goes through a local deserializer until pimalaya-config ships an optional variant of its own.
+`vdir.root`, `pimdir.root`, `tls.cert`, `tls.client.cert` and `tls.client.key` are the paths concerned, the `tls` table being pimalaya-config's own; a CalDAV or JMAP Basic `username` is expanded the same way.
 
 ### Requirement: The vdir home is `vdir.root`
 An account's `vdir` block SHALL name the vdir home, the directory holding one calendar per immediate subdirectory, in `root`, its `~` and environment variables expanded as it is read ("Paths are shell-expanded"), as `pimdir.root` names a store. `vdir.home-dir`, the key 0.2 read, SHALL fail as an unknown field. A build without `vdir` loads the block unread.
@@ -144,7 +156,7 @@ An account's `vdir` block SHALL name the vdir home, the directory holding one ca
 ### Requirement: CalDAV locates its home-set two ways
 The `caldav` block SHALL offer exactly two mutually exclusive routes, `server` and `home`, and calendula SHALL resolve no domain through DNS SRV records.
 
-`server` names the context root the principal and home-set walk starts from, taking a full URL, a bare domain or `domain:port`, and is parsed when it is used rather than when it is read. A value naming no scheme (no `://`) SHALL be read as `https://` followed by it; a value naming one SHALL be read as written and refused when it does not parse or its scheme is not `http` nor `https`, never prefixed. A `server` naming an `https` origin (no path) SHALL be probed at `.well-known/caldav` (RFC 6764 §5), as cardamum probes `.well-known/carddav`, and the walk SHALL start from the redirect target when the server answers one over `https`; a redirect to another scheme SHALL be ignored with a warning, the credential going where the target points, and a failed probe SHALL leave the origin as it is. `home` pins the home-set outright.
+`server` names the context root the principal and home-set walk starts from, taking a full URL, a bare domain or `domain:port`, and is parsed when it is used rather than when it is read. A value naming no scheme (no `://`) SHALL be read as `https://` followed by it; a value naming one SHALL be read as written and refused when it does not parse or its scheme is not `http` nor `https`, never prefixed. A `server` naming an `https` origin (no path) SHALL be probed at `.well-known/caldav` (RFC 6764 §5), as cardamum probes `.well-known/carddav`, and the walk SHALL start from the redirect target when the server answers one over `https`; a redirect to another scheme SHALL be ignored with a warning, the credential going where the target points, and a failed probe SHALL leave the origin as it is; an `https` target leaving the origin of `server` (another host or port) SHALL be followed with a warning naming both origins and nothing else of either URL, since the credential follows the base URL there. `home` pins the home-set outright.
 
 A block carrying neither SHALL be rejected by name, and one carrying both SHALL be refused before anything connects, `account check` included.
 
@@ -155,22 +167,25 @@ A `caldav.discover` key, the RFC 6764 route an earlier calendula offered, SHALL 
 - WHEN any calendula command loads it
 - THEN it fails before reaching a backend, naming the unknown field `discover`
 
+#### Scenario: A probe moving the DAV root to another origin
+- GIVEN `caldav.server = "https://example.org"` whose `.well-known/caldav` answers 301 to `https://dav.other.example/dav/`
+- WHEN any CalDAV command opens the account
+- THEN the walk goes on at `https://dav.other.example/dav/` as before, and a warning names `https://example.org` and `https://dav.other.example`, with no path or userinfo
+
 ### Requirement: Secrets are read, never written
 A CalDAV password, a CalDAV token or a gcal token SHALL be a secret read from the configuration itself or from the standard output of a command.
 
 calendula SHALL NOT write a secret anywhere: an OAuth 2.0 token broker is a command like any other, and a missing value surfaces when the account is tested. Google expires an access token within the hour, so a token broker is the practical answer there rather than a stored value.
 
 ### Requirement: A credential command runs once per account
-Every secret an account resolves in one run SHALL go through a single resolver, so a command two of its backend blocks name is spawned once and its value handed to both. A `pass` or `gpg` entry shared by `caldav` and `gcal` therefore costs one unlock per account check, not one per backend.
+Every secret an account resolves in one run, a credential or a proxy password, SHALL go through io-pim's `pim_secret_resolve` and one `PimMemo`, which the session holds and lends to a client for the time of a command (src/session.rs), so a command two of its backend blocks name is spawned once and its value handed to both. A `pass` or `gpg` entry shared by `caldav` and `gcal` therefore costs one unlock per account check, not one per backend.
 
 Distinctness is the configured command's own shape, and never crosses the two of them: a shell line and the argv spelling that runs it through the platform shell are two commands.
 
-The resolver holds plaintext for as long as it lives, so it SHALL be built where the backends of one account are assembled, the unified client of the account or `account check`, and dropped with them, never held for the life of the process. The unified client SHALL keep it across the reconnection that follows a composer, so a reopened backend runs no secret command again.
-
-A caller opening a single backend SHALL keep resolving through a resolver of its own, so the shape stays the same everywhere and nothing outlives its account.
+The memo holds plaintext, so it SHALL live no longer than the account a session loaded: a failed command clears it with that account ("A session keeps its connections and drops them on a failure", backends). It SHALL be kept across the reconnection that follows a composer, so a reopened backend runs no secret command again. A secret a server refuses SHALL be forgotten, so an account of two backends sharing one may run its command again after the first is refused.
 
 ### Requirement: A backend names the ALPN it offers
-A backend whose protocol pins an HTTP version SHALL expose an `alpn` key, a list of identifiers offered during the TLS handshake. Unset offers the protocol default, an explicit empty list skips ALPN negotiation and a non-empty list replaces the default.
+A backend whose protocol pins an HTTP version SHALL expose an `alpn` key, a list of identifiers offered during the TLS handshake, under rustls and native-tls alike. Unset offers the protocol default, an explicit empty list skips ALPN negotiation and a non-empty list replaces the default.
 
 `caldav.alpn`, `jmap.alpn`, `gcal.alpn` and `msgraph.alpn` default to `http/1.1`, the only version io-http speaks.
 

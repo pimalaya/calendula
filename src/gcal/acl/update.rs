@@ -3,9 +3,12 @@
 //! The `calendula gcal acl update` command, changing the role an existing
 //! rule grants.
 
-use anyhow::Result;
+use anyhow::{Error, Result};
 use clap::Parser;
-use io_gcal::v3::rest::acl::{GcalAclRule, GcalAclScope, GcalAclScopeType};
+use io_gcal::v3::{
+    client::GcalRun,
+    rest::acl::{GcalAclRule, GcalAclScope, GcalAclScopeType},
+};
 use pimalaya_cli::{
     error::{CodedError, CommonCode},
     printer::Printer,
@@ -55,7 +58,7 @@ pub struct GcalAclUpdateCommand {
 }
 
 impl GcalAclUpdateCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: GcalClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: GcalClient) -> Result<()> {
         let scope = rule_scope(&self.rule_id, self.scope.as_deref(), self.value.as_deref())?;
         let role = render::parse_access_role(&self.role)?;
         let calendar_id = client.account.calendar_id(self.calendar_id)?;
@@ -65,7 +68,13 @@ impl GcalAclUpdateCommand {
             ..Default::default()
         };
 
-        client.acl_rule_update(&calendar_id, &self.rule_id, &rule, Some(self.notify))?;
+        client.app.gcal_acl_rule_update(
+            client.session,
+            &calendar_id,
+            &self.rule_id,
+            &rule,
+            Some(self.notify),
+        )?;
 
         printer.out(IdReceipt {
             id: self.rule_id,
@@ -128,7 +137,7 @@ fn rule_scope(rule_id: &str, scope: Option<&str>, value: Option<&str>) -> Result
 }
 
 /// A refusal of the command line, coded `usage-invalid`, exit 2.
-fn usage(message: String) -> anyhow::Error {
+fn usage(message: String) -> Error {
     CodedError::new(CommonCode::UsageInvalid, message).into()
 }
 
@@ -137,7 +146,7 @@ mod tests {
     use io_gcal::v3::rest::acl::GcalAclScopeType;
     use pimalaya_cli::error::{CommonCode, code_of};
 
-    use super::rule_scope;
+    use crate::gcal::acl::update::rule_scope;
 
     /// The scope and its value come from the rule id, a restated one
     /// agreeing with it, whatever its case.

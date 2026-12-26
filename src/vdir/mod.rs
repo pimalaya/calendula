@@ -1,10 +1,10 @@
 //! # Vdir
 //!
-//! The vdir backend: the shared-API adapter over io-vdir, the client
-//! rooted at a home directory, and the `vdir` commands over its collections
-//! and their raw items.
+//! The vdir protocol: the client the commands are lent, over io-vdir's
+//! session, and the `vdir` commands over the collections of the home and
+//! their raw items. The unified commands run on io-vdir's binding
+//! (`crate::shared::run`).
 
-pub mod backend;
 pub mod cli;
 pub mod client;
 pub mod create;

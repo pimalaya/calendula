@@ -5,6 +5,7 @@
 
 use anyhow::Result;
 use clap::Parser;
+use io_webdav::client::WebdavRun;
 use pimalaya_cli::printer::Printer;
 
 use crate::{caldav::client::CaldavClient, shared::receipt::IdReceipt};
@@ -20,8 +21,10 @@ pub struct CaldavRmcolCommand {
 }
 
 impl CaldavRmcolCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CaldavClient) -> Result<()> {
-        client.delete_calendar(&self.calendar_id)?;
+    pub fn execute(self, printer: &mut impl Printer, client: CaldavClient) -> Result<()> {
+        client
+            .app
+            .caldav_calendar_delete(client.session, &self.calendar_id)?;
 
         printer.out(IdReceipt {
             id: self.calendar_id,

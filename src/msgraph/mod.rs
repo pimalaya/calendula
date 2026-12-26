@@ -1,11 +1,10 @@
 //! # Microsoft Graph
 //!
-//! The Microsoft Graph arm of the shared-API client ([`backend`]): a
-//! user's Outlook calendars over io-msgraph, events projected through its
-//! `ical` feature; and the Graph-specific command tree ([`cli`]), nested
-//! by Graph resource as cardamum's is.
+//! The Graph-specific command tree ([`cli`]), nested by Graph resource as
+//! cardamum's is, over the session of the account's Graph backend
+//! ([`client`]). The unified commands run on io-msgraph's binding, which
+//! projects a user's Outlook events onto iCalendar.
 
-pub mod backend;
 pub mod calendars;
 pub mod cli;
 pub mod client;

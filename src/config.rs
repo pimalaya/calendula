@@ -12,69 +12,32 @@
 //! block of a backend left out of the build loads unread into
 //! [`AccountConfig`], so one file serves every build, and a command
 //! reaching it fails with `backend-not-built`. A key or a table
-//! calendula does not read fails as any unknown one does.
+//! calendula does not read fails as any unknown one does. The `tls` and
+//! `proxy` tables are pimalaya-config's.
 
-use std::collections::HashMap;
-#[cfg(any(
-    feature = "vdir",
-    feature = "caldav",
-    feature = "jmap",
-    feature = "pimdir",
-    feature = "gcal",
-    feature = "msgraph"
-))]
-use std::path::PathBuf;
+#[cfg(network)]
+pub mod net;
+pub mod pim;
 
-#[cfg(any(
-    feature = "caldav",
-    feature = "jmap",
-    feature = "gcal",
-    feature = "msgraph"
-))]
-use anyhow::{Result, bail};
-#[cfg(any(
-    feature = "caldav",
-    feature = "jmap",
-    feature = "gcal",
-    feature = "msgraph"
-))]
-use pimalaya_config::secret::{Secret, SecretResolver};
-#[cfg(any(
-    feature = "caldav",
-    feature = "jmap",
-    feature = "gcal",
-    feature = "msgraph"
-))]
-use pimalaya_config::toml::opt_shell_expanded_path;
-#[cfg(any(
-    feature = "vdir",
-    feature = "pimdir",
-    feature = "caldav",
-    feature = "jmap",
-    feature = "gcal",
-    feature = "msgraph"
-))]
-use pimalaya_config::toml::shell_expanded_path;
+use std::{collections::HashMap, path::PathBuf};
+
+use anyhow::Result;
 #[cfg(any(feature = "caldav", feature = "jmap"))]
-use pimalaya_config::toml::shell_expanded_string;
-use pimalaya_config::{command::CommandConfig, toml::TomlConfig};
+use anyhow::bail;
+use io_free::run::Run;
+use io_fs_std::fs_path_from_std;
 #[cfg(any(
     feature = "caldav",
     feature = "jmap",
     feature = "gcal",
     feature = "msgraph"
 ))]
-use pimalaya_stream::{
-    proxy::{Proxy, ProxyAuth},
-    tls::{Rustls, RustlsCrypto, Tls, TlsClient, TlsProvider, TlsServer},
+use pimalaya_config::secret::Secret;
+use pimalaya_config::{
+    command::CommandConfig,
+    net::{ProxyConfig, TlsConfig},
+    toml::{LoadError, TomlConfig, load},
 };
-#[cfg(any(
-    feature = "caldav",
-    feature = "jmap",
-    feature = "gcal",
-    feature = "msgraph"
-))]
-use secrecy::SecretString;
 use serde::Deserialize;
 #[cfg(not(all(
     feature = "vdir",
@@ -90,6 +53,8 @@ use serde::{Deserializer, de::Error as _};
 #[cfg(any(feature = "caldav", feature = "jmap"))]
 use url::{ParseError, Url};
 
+use crate::app::App;
+
 /// The whole configuration file: global options and every account,
 /// refusing a key it does not know.
 #[derive(Debug, Default, Deserialize)]
@@ -103,6 +68,23 @@ pub struct Config {
     pub event: EventConfig,
     /// One `[accounts.<name>]` block per account.
     pub accounts: HashMap<String, AccountConfig>,
+}
+
+impl Config {
+    /// Loads the configuration from `paths`, or from every default path
+    /// that exists.
+    ///
+    /// A missing configuration fails with pimalaya-config's
+    /// `ConfigMissingError` itself, which `main` meets with the welcome.
+    pub fn load(paths: &[PathBuf]) -> Result<Self> {
+        let paths: Vec<_> = paths.iter().map(|path| fs_path_from_std(path)).collect();
+
+        match App::local().run(|io| load::<Self, _>(io, &paths)) {
+            Ok(config) => Ok(config),
+            Err(LoadError::Missing(missing)) => Err(missing.into()),
+            Err(err) => Err(err.into()),
+        }
+    }
 }
 
 impl TomlConfig for Config {
@@ -155,23 +137,29 @@ pub struct AccountConfig {
     #[serde(default)]
     pub event: EventConfig,
     /// Proxy every network backend of this account goes through, unless
-    /// its own block names one.
-    #[cfg(any(
-        feature = "caldav",
-        feature = "jmap",
-        feature = "gcal",
-        feature = "msgraph"
-    ))]
+    /// its own block names one, read by every build.
+    #[cfg_attr(
+        not(any(
+            feature = "caldav",
+            feature = "jmap",
+            feature = "gcal",
+            feature = "msgraph"
+        )),
+        allow(dead_code)
+    )]
     #[serde(default)]
     pub proxy: Option<ProxyConfig>,
     /// TLS every network backend of this account uses, each field its own
-    /// `tls` leaves unset taking the account's.
-    #[cfg(any(
-        feature = "caldav",
-        feature = "jmap",
-        feature = "gcal",
-        feature = "msgraph"
-    ))]
+    /// `tls` leaves unset taking the account's, read by every build.
+    #[cfg_attr(
+        not(any(
+            feature = "caldav",
+            feature = "jmap",
+            feature = "gcal",
+            feature = "msgraph"
+        )),
+        allow(dead_code)
+    )]
     pub tls: Option<TlsConfig>,
     /// vdir backend: one local directory per calendar.
     #[cfg(feature = "vdir")]
@@ -215,26 +203,6 @@ pub struct AccountConfig {
     #[cfg(not(feature = "msgraph"))]
     #[serde(default)]
     pub msgraph: Option<IgnoredAny>,
-    /// The account proxy, loaded unread by a build with no network backend.
-    #[cfg(not(any(
-        feature = "caldav",
-        feature = "jmap",
-        feature = "gcal",
-        feature = "msgraph"
-    )))]
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub proxy: Option<IgnoredAny>,
-    /// The account TLS, loaded unread by a build with no network backend.
-    #[cfg(not(any(
-        feature = "caldav",
-        feature = "jmap",
-        feature = "gcal",
-        feature = "msgraph"
-    )))]
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub tls: Option<IgnoredAny>,
 }
 
 impl AccountConfig {
@@ -372,7 +340,7 @@ pub struct VdirConfig {
     /// Filesystem path of the vdir home: the directory holding one
     /// subdirectory per calendar. Shell-expanded at load, so `~` and
     /// environment variables both work, as in `pimdir.root`.
-    #[serde(deserialize_with = "shell_expanded_path")]
+    #[serde(deserialize_with = "pimalaya_config::shell::expanded")]
     pub root: PathBuf,
 }
 
@@ -387,7 +355,7 @@ pub struct VdirConfig {
 pub struct PimdirConfig {
     /// The store directory, holding the SQLite index and the blob
     /// tree. Shell-expanded at load.
-    #[serde(deserialize_with = "shell_expanded_path")]
+    #[serde(deserialize_with = "pimalaya_config::shell::expanded")]
     pub root: PathBuf,
     /// The account whose collections this client reads, the name the
     /// sync engine groups them under (pimdir STORAGE §9.2).
@@ -490,7 +458,7 @@ pub enum CaldavAuthConfig {
     /// an app password.
     Basic {
         /// The login to present.
-        #[serde(deserialize_with = "shell_expanded_string")]
+        #[serde(deserialize_with = "pimalaya_config::shell::expanded")]
         username: String,
         /// The password, read from the configuration or from the
         /// standard output of a command.
@@ -524,9 +492,9 @@ pub struct JmapConfig {
     /// ALPN identifiers offered during the TLS handshake, `["http/1.1"]`
     /// by default since JMAP rides on HTTP/1.1.
     ///
-    /// An empty list skips ALPN negotiation. Only rustls reads it,
-    /// `native-tls` ignores ALPN.
-    #[serde(default = "io_jmap::client::JmapClientStd::default_alpn")]
+    /// An empty list skips ALPN negotiation. It is offered under rustls and
+    /// native-tls alike.
+    #[serde(default = "default_jmap_alpn")]
     pub alpn: Vec<String>,
     /// Proxy the connection goes through, falling back to the account one
     /// and then to the `all_proxy`/`https_proxy` environment variables.
@@ -534,6 +502,13 @@ pub struct JmapConfig {
     pub proxy: Option<ProxyConfig>,
     /// Authentication configuration.
     pub auth: JmapAuthConfig,
+}
+
+/// ALPN identifiers JMAP offers when `jmap.alpn` is unset, pinning the
+/// HTTP/1.1 io-http speaks.
+#[cfg(feature = "jmap")]
+pub fn default_jmap_alpn() -> Vec<String> {
+    vec![String::from("http/1.1")]
 }
 
 /// JMAP authentication configuration.
@@ -548,11 +523,31 @@ pub enum JmapAuthConfig {
     /// HTTP Basic authentication.
     Basic {
         /// The username the server knows the account by.
-        #[serde(deserialize_with = "shell_expanded_string")]
+        #[serde(deserialize_with = "pimalaya_config::shell::expanded")]
         username: String,
         /// The matching password, read from the configured secret.
         password: Secret,
     },
+}
+
+/// The URL of the `jmap.server` key: a bare authority over `https`, the
+/// `jmap` and `jmaps` schemes standing for `http` and `https`.
+#[cfg(feature = "jmap")]
+pub fn parse_jmap_server(server: &str) -> Result<Url> {
+    let url = parse_server(server, "https", &["http", "https", "jmap", "jmaps"])?;
+
+    let scheme = match url.scheme() {
+        "jmap" => "http",
+        "jmaps" => "https",
+        _ => return Ok(url),
+    };
+
+    if url.host_str().is_none_or(str::is_empty) {
+        bail!("Invalid JMAP server `{server}`: it names no host");
+    }
+
+    let rest = &url.as_str()[url.scheme().len()..];
+    parse_url(&format!("{scheme}{rest}"))
 }
 
 /// Parses a `server` config string into a URL.
@@ -590,8 +585,8 @@ pub struct GcalConfig {
     /// ALPN identifiers offered during the TLS handshake.
     ///
     /// Unset offers [`default_gcal_alpn`], an empty list skips ALPN
-    /// negotiation and a non-empty one replaces the default. Only
-    /// rustls reads it, native-tls ignoring ALPN altogether.
+    /// negotiation and a non-empty one replaces the default, under
+    /// rustls and native-tls alike.
     pub alpn: Option<Vec<String>>,
     /// Proxy the Google Calendar connection goes through, overriding the
     /// account's `proxy`, and then the `all_proxy` and `https_proxy`
@@ -675,224 +670,6 @@ pub struct MsgraphAuthConfig {
     pub token: Secret,
 }
 
-/// Proxy configuration.
-///
-/// `url` is a `socks5://`, `socks5h://` or `http://` proxy URL. Its user
-/// info authenticates too, but `username` and `password` keep the secret
-/// out of the URL.
-#[cfg(any(
-    feature = "caldav",
-    feature = "jmap",
-    feature = "gcal",
-    feature = "msgraph"
-))]
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct ProxyConfig {
-    /// The proxy URL.
-    pub url: String,
-    /// The proxy username, required by `password`.
-    pub username: Option<String>,
-    /// The proxy password, read from the configuration or from the
-    /// standard output of a command.
-    pub password: Option<Secret>,
-}
-
-#[cfg(any(
-    feature = "caldav",
-    feature = "jmap",
-    feature = "gcal",
-    feature = "msgraph"
-))]
-impl ProxyConfig {
-    /// Resolves an optional configuration, an absent one reading the
-    /// environment at connect time.
-    pub fn resolve(config: Option<Self>, resolver: &mut SecretResolver) -> Result<Proxy> {
-        match config {
-            Some(config) => config.try_into_proxy(resolver),
-            None => Ok(Proxy::System),
-        }
-    }
-
-    /// Resolves the configuration into a runtime [`Proxy`], the password
-    /// going through `resolver`.
-    pub fn try_into_proxy(self, resolver: &mut SecretResolver) -> Result<Proxy> {
-        let mut proxy = Proxy::from_url(&self.url)?;
-
-        let auth = match (self.username, self.password) {
-            (None, None) => return Ok(proxy),
-            (None, Some(_)) => bail!("Proxy password requires a username"),
-            (Some(user), pass) => ProxyAuth {
-                user,
-                pass: match pass {
-                    Some(pass) => resolver.resolve(pass)?,
-                    None => SecretString::default(),
-                },
-            },
-        };
-
-        match &mut proxy {
-            Proxy::Socks5 { auth: slot, .. } | Proxy::Http { auth: slot, .. } => {
-                *slot = Some(auth);
-            }
-            Proxy::None | Proxy::System => {}
-        }
-
-        Ok(proxy)
-    }
-}
-
-/// SSL/TLS configuration.
-#[cfg(any(
-    feature = "caldav",
-    feature = "jmap",
-    feature = "gcal",
-    feature = "msgraph"
-))]
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct TlsConfig {
-    /// TLS implementation. Unset takes the first compiled in, rustls
-    /// before native-tls.
-    pub provider: Option<TlsProviderConfig>,
-    /// rustls options, ignored when native-tls is the provider.
-    #[serde(default)]
-    pub rustls: RustlsConfig,
-    /// PEM certificate to trust, shell-expanded at load.
-    ///
-    /// Pinned to the server's leaf under rustls and taken as a root
-    /// certificate under native-tls.
-    #[serde(default, deserialize_with = "opt_shell_expanded_path")]
-    pub cert: Option<PathBuf>,
-    /// A client certificate, presented when the server asks for one.
-    pub client: Option<TlsClientConfig>,
-}
-
-#[cfg(any(
-    feature = "caldav",
-    feature = "jmap",
-    feature = "gcal",
-    feature = "msgraph"
-))]
-impl TlsConfig {
-    /// Takes from `account` each field this block leaves unset: the
-    /// provider, the rustls crypto, the trusted certificate and the
-    /// client certificate.
-    pub fn inherit(&mut self, account: &TlsConfig) {
-        if self.provider.is_none() {
-            self.provider.clone_from(&account.provider);
-        }
-        if self.rustls.crypto.is_none() {
-            self.rustls.crypto.clone_from(&account.rustls.crypto);
-        }
-        if self.cert.is_none() {
-            self.cert.clone_from(&account.cert);
-        }
-        if self.client.is_none() {
-            self.client.clone_from(&account.client);
-        }
-    }
-}
-
-/// Client certificate configuration, both in PEM format.
-#[cfg(any(
-    feature = "caldav",
-    feature = "jmap",
-    feature = "gcal",
-    feature = "msgraph"
-))]
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct TlsClientConfig {
-    /// The certificate, optionally followed by its intermediates.
-    #[serde(deserialize_with = "shell_expanded_path")]
-    pub cert: PathBuf,
-    /// The private key, PKCS#8 under native-tls.
-    #[serde(deserialize_with = "shell_expanded_path")]
-    pub key: PathBuf,
-}
-
-/// Which TLS implementation carries the connection.
-#[cfg(any(
-    feature = "caldav",
-    feature = "jmap",
-    feature = "gcal",
-    feature = "msgraph"
-))]
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub enum TlsProviderConfig {
-    /// The pure-Rust rustls stack.
-    Rustls,
-    /// The platform's own TLS stack.
-    NativeTls,
-}
-
-/// rustls-specific options.
-#[cfg(any(
-    feature = "caldav",
-    feature = "jmap",
-    feature = "gcal",
-    feature = "msgraph"
-))]
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct RustlsConfig {
-    /// Crypto provider. Unset prefers ring, else aws-lc-rs.
-    pub crypto: Option<RustlsCryptoConfig>,
-}
-
-/// Which cryptographic provider backs rustls.
-#[cfg(any(
-    feature = "caldav",
-    feature = "jmap",
-    feature = "gcal",
-    feature = "msgraph"
-))]
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub enum RustlsCryptoConfig {
-    /// The aws-lc-rs provider.
-    Aws,
-    /// The ring provider.
-    Ring,
-}
-
-#[cfg(any(
-    feature = "caldav",
-    feature = "jmap",
-    feature = "gcal",
-    feature = "msgraph"
-))]
-impl TlsConfig {
-    /// Builds the runtime [`Tls`] handle the connect helpers expect,
-    /// folding in the protocol-level `alpn` list.
-    ///
-    /// The TOML schema never exposes `tls.rustls.alpn` directly, the
-    /// per-backend `alpn` field standing for it. An empty list skips
-    /// ALPN, so every caller says what it negotiates.
-    pub fn into_tls(self, alpn: Vec<String>) -> Tls {
-        Tls {
-            provider: self.provider.map(|provider| match provider {
-                TlsProviderConfig::Rustls => TlsProvider::Rustls,
-                TlsProviderConfig::NativeTls => TlsProvider::NativeTls,
-            }),
-            rustls: Rustls {
-                crypto: self.rustls.crypto.map(|crypto| match crypto {
-                    RustlsCryptoConfig::Aws => RustlsCrypto::Aws,
-                    RustlsCryptoConfig::Ring => RustlsCrypto::Ring,
-                }),
-                alpn,
-            },
-            server: self.cert.map(|cert| TlsServer { cert }),
-            client: self.client.map(|client| TlsClient {
-                cert: client.cert,
-                key: client.key,
-            }),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{collections::HashMap, fs, io::Write, path::PathBuf};
@@ -900,6 +677,19 @@ mod tests {
     use tempfile::NamedTempFile;
 
     use crate::config::*;
+
+    #[cfg(any(
+        feature = "vdir",
+        feature = "caldav",
+        feature = "jmap",
+        feature = "pimdir",
+        feature = "gcal",
+        feature = "msgraph"
+    ))]
+    use std::env;
+
+    #[cfg(all(feature = "caldav", feature = "gcal"))]
+    use pimalaya_config::net::TlsProviderConfig;
 
     /// The home directory the tilde in a test path stands for.
     #[cfg(any(
@@ -911,20 +701,56 @@ mod tests {
         feature = "msgraph"
     ))]
     fn home() -> PathBuf {
-        let home = std::env::var("HOME").expect("HOME must be set to expand a tilde");
+        let home = env::var("HOME").expect("HOME must be set to expand a tilde");
         PathBuf::from(home)
     }
 
-    /// Expansion happens at deserialize, so no call site can read a
-    /// literal `./~/…` directory under the current one; an environment
-    /// variable expands as the tilde does.
+    /// The account `a` of `document`, loaded as `-c` loads a file, its
+    /// marked fields expanded from the environment.
+    #[cfg(any(
+        feature = "vdir",
+        feature = "caldav",
+        feature = "jmap",
+        feature = "pimdir",
+        feature = "gcal",
+        feature = "msgraph"
+    ))]
+    fn load_account(document: &str) -> AccountConfig {
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(document.as_bytes()).unwrap();
+
+        let mut config = Config::load(&[file.path().to_path_buf()]).unwrap();
+        config.accounts.remove("a").unwrap()
+    }
+
+    /// A `-c` path that is not UTF-8 reaches the filesystem as spelled,
+    /// never through lossy text.
+    #[cfg(unix)]
+    #[test]
+    fn a_configuration_path_that_is_not_utf8_loads() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(OsStr::from_bytes(b"config-\xff.toml"));
+        fs::write(&path, "[accounts.a]\n").unwrap();
+
+        let config = Config::load(&[path]).unwrap();
+        assert!(config.accounts.contains_key("a"));
+    }
+
+    /// The loader expands a path, so no call site can read a literal
+    /// `./~/…` directory under the current one; an environment variable
+    /// expands as the tilde does.
     #[cfg(feature = "vdir")]
     #[test]
-    fn a_vdir_root_expands_its_tilde_at_deserialize() {
+    fn a_vdir_root_expands_its_tilde_at_load() {
         for root in ["~/calendars", "$HOME/calendars"] {
-            let document = format!("root = {root:?}");
-            let config: VdirConfig = toml::from_str(&document).unwrap();
-            assert_eq!(config.root, home().join("calendars"), "{root}");
+            let account = load_account(&format!("[accounts.a]\nvdir.root = {root:?}"));
+            assert_eq!(
+                account.vdir.unwrap().root,
+                home().join("calendars"),
+                "{root}"
+            );
         }
     }
 
@@ -944,45 +770,54 @@ mod tests {
 
     #[cfg(feature = "pimdir")]
     #[test]
-    fn a_pimdir_root_expands_its_tilde_at_deserialize() {
-        let config: PimdirConfig = toml::from_str(r#"root = "~/store""#).unwrap();
-        assert_eq!(config.root, home().join("store"));
+    fn a_pimdir_root_expands_its_tilde_at_load() {
+        let account = load_account("[accounts.a]\npimdir.root = \"~/store\"");
+        assert_eq!(account.pimdir.unwrap().root, home().join("store"));
     }
 
-    /// The optional path takes the same treatment, and an absent key
-    /// still reaches `None` rather than the deserializer.
+    /// The account's TLS paths expand at load, its client certificate
+    /// with its key, and an absent certificate stays `None`, in every build
+    /// with a backend.
     #[cfg(any(
+        feature = "vdir",
         feature = "caldav",
         feature = "jmap",
+        feature = "pimdir",
         feature = "gcal",
         feature = "msgraph"
     ))]
     #[test]
-    fn a_tls_certificate_expands_its_tilde_and_stays_optional() {
-        let config: TlsConfig = toml::from_str(r#"cert = "~/ca.pem""#).unwrap();
-        assert_eq!(config.cert, Some(home().join("ca.pem")));
+    fn the_tls_paths_expand_at_load() {
+        let document = "[accounts.a]\ntls.cert = \"~/ca.pem\"\n\
+                        tls.client = { cert = \"~/me.pem\", key = \"~/me.key.pem\" }";
+        let tls = load_account(document).tls.unwrap();
+        let client = tls.client.unwrap();
 
-        let config: TlsConfig = toml::from_str("").unwrap();
-        assert_eq!(config.cert, None);
-    }
-
-    /// A client certificate comes with its key, both paths expanded, and
-    /// a certificate without its key is refused.
-    #[cfg(any(
-        feature = "caldav",
-        feature = "jmap",
-        feature = "gcal",
-        feature = "msgraph"
-    ))]
-    #[test]
-    fn a_client_certificate_needs_its_key() {
-        let config: TlsConfig =
-            toml::from_str(r#"client = { cert = "~/me.pem", key = "~/me.key.pem" }"#).unwrap();
-        let client = config.client.unwrap();
+        assert_eq!(tls.cert, Some(home().join("ca.pem")));
         assert_eq!(client.cert, home().join("me.pem"));
         assert_eq!(client.key, home().join("me.key.pem"));
 
-        assert!(toml::from_str::<TlsConfig>(r#"client.cert = "~/me.pem""#).is_err());
+        let tls = load_account("[accounts.a]\ntls.provider = \"rustls\"")
+            .tls
+            .unwrap();
+        assert_eq!(tls.cert, None);
+    }
+
+    /// The account's `tls` and `proxy` tables are read by every build, one
+    /// with no network backend included, a malformed one refused alike.
+    #[test]
+    fn a_malformed_tls_or_proxy_table_is_refused_by_every_build() {
+        let tables = [
+            ("tls.client.cert = \"/me.pem\"", "missing field `key`"),
+            ("tls.rustls.cypto = \"ring\"", "unknown field `cypto`"),
+            ("proxy.user = \"alice\"", "unknown field `user`"),
+        ];
+
+        for (table, expected) in tables {
+            let text = format!("[accounts.a]\n{table}\n");
+            let err = toml::from_str::<Config>(&text).unwrap_err().to_string();
+            assert!(err.contains(expected), "{err}");
+        }
     }
 
     /// A backend's `tls` takes from the account's each field it leaves
@@ -1032,6 +867,31 @@ mod tests {
             let config: CaldavConfig = toml::from_str(&document).unwrap();
             assert_eq!(config.server.as_deref(), Some(spelling));
         }
+    }
+
+    /// A `home` whose host is not ASCII is refused naming the host and its
+    /// Punycode form as the way out, which loads: no Unicode IDNA back end
+    /// is linked.
+    #[cfg(feature = "caldav")]
+    #[test]
+    fn a_caldav_home_outside_ascii_names_its_punycode_form() {
+        let home = |url: &str| {
+            let document = format!("home = \"{url}\"\nauth = \"none\"");
+            toml::from_str::<CaldavConfig>(&document).map(|config| config.home)
+        };
+
+        let hint = "Host `bücher.example` is not ASCII: write it in its Punycode form";
+        for url in [
+            "https://bücher.example/dav/",
+            "https://alice@bücher.example:8443/dav/",
+        ] {
+            let err = home(url).unwrap_err().to_string();
+            assert!(err.contains(hint), "{url}: {err}");
+        }
+
+        let punycode = "https://xn--bcher-kva.example/dav/";
+        let loaded = home(punycode).unwrap().map(String::from);
+        assert_eq!(loaded.as_deref(), Some(punycode));
     }
 
     /// A table or a key an earlier calendula read is refused as any
@@ -1170,37 +1030,6 @@ mod tests {
         assert_eq!(jmap.url, "socks5h://localhost:1080");
         assert_eq!(gcal.url, "socks5h://localhost:1080");
         assert_eq!(msgraph.url, "http://proxy.example.org:3128");
-    }
-
-    /// A password needs a username, and both reach the runtime proxy, the
-    /// password through the resolver.
-    #[cfg(any(
-        feature = "caldav",
-        feature = "jmap",
-        feature = "gcal",
-        feature = "msgraph"
-    ))]
-    #[test]
-    fn a_proxy_password_needs_a_username() {
-        use pimalaya_config::secret::SecretResolver;
-        use pimalaya_stream::proxy::Proxy;
-
-        let proxy = |document: &str| {
-            let config: ProxyConfig = toml::from_str(document).unwrap();
-            config.try_into_proxy(&mut SecretResolver::new())
-        };
-
-        let url = "url = \"http://localhost:3128\"\n";
-        let err = proxy(&format!("{url}password.raw = \"secret\"\n")).unwrap_err();
-        assert!(err.to_string().contains("requires a username"), "{err}");
-
-        let document = format!("{url}username = \"alice\"\npassword.raw = \"secret\"\n");
-        match proxy(&document).unwrap() {
-            Proxy::Http {
-                auth: Some(auth), ..
-            } => assert_eq!(auth.user, "alice"),
-            other => panic!("{other:?}"),
-        }
     }
 
     /// Checks config.sample.toml parses as written and once per rank fully
@@ -1412,5 +1241,35 @@ mod tests {
         }
 
         text.join("\n")
+    }
+
+    /// The `jmap` and `jmaps` schemes stand for `http` and `https`, port,
+    /// path and query kept, a host required and refused in Unicode as
+    /// `https` refuses it; the others pass as they are.
+    #[cfg(feature = "jmap")]
+    #[test]
+    fn the_jmap_schemes_map_onto_http() {
+        let cases = [
+            ("jmap://127.0.0.1:8080", "http://127.0.0.1:8080/"),
+            ("jmaps://jmap.example.org", "https://jmap.example.org/"),
+            (
+                "jmaps://jmap.example.org:8443/jmap/session?x=1",
+                "https://jmap.example.org:8443/jmap/session?x=1",
+            ),
+            ("jmap.example.org", "https://jmap.example.org/"),
+            ("http://jmap.example.org/", "http://jmap.example.org/"),
+        ];
+
+        for (server, url) in cases {
+            assert_eq!(parse_jmap_server(server).unwrap().as_str(), url, "{server}");
+        }
+
+        for server in ["jmap:///jmap/session", "jmaps:///"] {
+            let err = parse_jmap_server(server).unwrap_err();
+            assert!(err.to_string().contains("names no host"), "{server}: {err}");
+        }
+
+        let err = parse_jmap_server("jmaps://exämple.org").unwrap_err();
+        assert!(err.to_string().contains("Punycode"), "{err}");
     }
 }

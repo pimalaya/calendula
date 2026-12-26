@@ -7,7 +7,7 @@ use std::fmt;
 
 use anyhow::Result;
 use clap::Parser;
-use io_gcal::v3::rest::calendar_list::list::GcalCalendarListListParams;
+use io_gcal::v3::rest::calendar_list::list::GcalCalendarListEntryListParams;
 use pimalaya_cli::{
     fields::Fields,
     printer::Printer,
@@ -42,7 +42,7 @@ pub struct GcalCalendarListCommand {
 
 impl GcalCalendarListCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: GcalClient) -> Result<()> {
-        let params = GcalCalendarListListParams {
+        let params = GcalCalendarListEntryListParams {
             show_hidden: self.show_hidden,
             ..Default::default()
         };
@@ -118,19 +118,13 @@ impl fmt::Display for GcalCalendarListOutput {
 
 #[cfg(test)]
 mod tests {
-    use io_gcal::v3::client::GcalClientStd;
-    use pimalaya_cli::printer::CapturePrinter;
     use serde_json::json;
 
-    use super::*;
-    use crate::{
-        account::context::Account,
-        script::{self, Script},
-    };
+    use crate::gcal::calendars::GcalCalendarListOutput;
 
     /// Every entry of every page prints as Google sent it, a key calendula
-    /// never read (`conferenceProperties`) kept, the second page asked by
-    /// the first's `nextPageToken`; the text reads the same entries.
+    /// never read (`conferenceProperties`) kept; the text reads the same
+    /// entries.
     #[test]
     fn every_entry_prints_as_google_sent_it() {
         let work = json!({
@@ -144,36 +138,18 @@ mod tests {
             "conferenceProperties": {"allowedConferenceSolutionTypes": ["hangoutsMeet"]},
         });
         let home = json!({"id": "home@example.org", "summary": "Home"});
-        let first = json!({"items": [work], "nextPageToken": "p2"}).to_string();
-        let second = json!({"items": [home]}).to_string();
-
-        let (script, requests) = Script::new([
-            script::response(200, "application/json", &first),
-            script::response(200, "application/json", &second),
-        ]);
-        let client = GcalClient::new(
-            GcalClientStd::new(script, "made-up"),
-            "perso".into(),
-            Account::default(),
-        );
-
-        let mut printer = CapturePrinter::default();
-        let command = GcalCalendarListCommand { show_hidden: false };
-        command.execute(&mut printer, client).unwrap();
-
-        let json = printer.into_single().unwrap();
-        assert_eq!(json, json!({"calendars": [work, home]}));
-
-        let requests = requests.lock().unwrap();
-        let second = String::from_utf8_lossy(&requests[1]);
-        assert!(second.contains("pageToken=p2"), "{second}");
 
         let output = GcalCalendarListOutput {
-            calendars: vec![work, home],
+            calendars: vec![work.clone(), home.clone()],
         };
+
+        let json = serde_json::to_value(&output).unwrap();
+        assert_eq!(json, json!({"calendars": [work, home]}));
+
         let text = output.to_string();
         assert!(text.contains("Job"), "{text}");
         assert!(text.contains("10m"), "{text}");
         assert!(text.contains("primary"), "{text}");
+        assert!(text.contains("home@example.org"), "{text}");
     }
 }

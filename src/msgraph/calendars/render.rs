@@ -4,7 +4,7 @@
 
 use core::fmt;
 
-use io_msgraph::v1::rest::users::calendars::MsgraphCalendar;
+use io_msgraph::v1::{page::MsgraphPage, rest::users::calendars::MsgraphCalendar};
 use pimalaya_cli::{
     fields::Fields,
     records::{Record, Records},
@@ -29,6 +29,16 @@ pub struct MsgraphCalendarsOutput {
     /// Graph's `@odata.nextLink` resuming the listing, `null` on its
     /// last page.
     pub next_page: Option<String>,
+}
+
+impl From<MsgraphPage<MsgraphCalendar>> for MsgraphCalendarsOutput {
+    /// The page Graph answered, its `@odata.nextLink` as `nextPage`.
+    fn from(page: MsgraphPage<MsgraphCalendar>) -> Self {
+        Self {
+            calendars: page.value,
+            next_page: page.next_link,
+        }
+    }
 }
 
 impl fmt::Display for MsgraphCalendarsOutput {

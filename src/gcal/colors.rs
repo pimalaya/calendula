@@ -12,7 +12,7 @@ use pimalaya_cli::{columns::Columns, printer::Printer, sanitize};
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::gcal::client::GcalClient;
+use crate::{gcal::client::GcalClient, shared::raw_json::RawRead};
 
 /// Show the two colour palettes.
 ///
@@ -44,7 +44,7 @@ impl GcalColorsCommand {
             .collect();
 
         let text = GcalColorsOutput { rows }.to_string();
-        printer.out(crate::shared::raw_json::RawRead { value, text })
+        printer.out(RawRead { value, text })
     }
 }
 

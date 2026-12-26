@@ -12,7 +12,7 @@ use pimalaya_config::command::CommandConfig;
 
 use crate::{
     config::{AccountConfig, Config},
-    error,
+    error::code::calendar_default_missing,
 };
 
 /// Page size every `list` command falls back to.
@@ -20,7 +20,7 @@ const DEFAULT_LIST_PAGE_SIZE: u32 = 25;
 
 /// A configuration resolved for one run: every option a command reads,
 /// each still unset until an accessor supplies its default.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Account {
     /// Page size `event list` falls back to.
     pub events_list_page_size: Option<u32>,
@@ -52,7 +52,7 @@ impl Account {
     /// used; otherwise the command fails coded `calendar-default-missing`.
     pub fn calendar_id(&self, flag: Option<String>) -> Result<String> {
         flag.or_else(|| self.calendar_default.clone())
-            .ok_or_else(error::calendar_default_missing)
+            .ok_or_else(calendar_default_missing)
     }
 
     /// Resolves the composer an event is edited through.

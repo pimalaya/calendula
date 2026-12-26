@@ -18,35 +18,45 @@
 //! [`io_pimdir`] the offline store a sync engine fills, its reader, its
 //! producer queueing writes and its search index.
 //!
-//! [`io_http`] is the request and response state machines WebDAV and the REST
-//! clients run on, and `ical` the iCalendar parser and editor.
+//! [`io_http`] is the request and response coroutines WebDAV and the REST
+//! clients run on, with the layer keeping their connections, and `ical`
+//! the iCalendar parser and editor.
 //!
-//! The `pimalaya_cli`, `pimalaya_config` and `pimalaya_stream` toolkits supply
-//! the clap scaffolding, the printer and its plain text shapes, the welcome,
-//! the REPL and MCP core; the TOML loading, the accounts and the secrets;
-//! and the blocking transport with its TLS providers. Every coroutine lives
-//! in those libraries and calendula implements none: all real I/O is
-//! concentrated there.
+//! The `pimalaya_cli` and `pimalaya_config` toolkits supply the clap
+//! scaffolding, the printer and its plain text shapes, the welcome, the REPL
+//! and MCP core; the TOML loading, the accounts, the secrets and the `tls`
+//! and `proxy` tables. The std host of each domain (io-net-std, io-fs-std,
+//! io-env-std, io-process-std, io-random-std) supplies the module answering
+//! the network, filesystem, environment, process and random requests,
+//! io-net-std with the TLS providers and the proxy decision. Every
+//! coroutine lives in those libraries and calendula implements none.
+//!
+//! calendula runs those coroutines on one io-free catalogue ([`app`]): the
+//! configuration loader, the secret commands, vdir and the four network
+//! backends. A client keeps one `App` for the backends of its account, each
+//! network one connecting with the profile `config::net` adds when it is
+//! first used. io-pimdir's blocking client does its own I/O.
 //!
 //! ## The cross-protocol layer calendula owns
 //!
 //! There is no aggregator crate between the CLI and the io-* libraries.
 //! calendula owns its own cross-protocol types
-//! ([`shared::calendar::Calendar`], [`shared::item::CalendarItem`]) and its
-//! own dispatcher ([`shared::client::CalendarClient`]), an enum holding
-//! exactly one backend.
+//! ([`shared::calendar::Calendar`], [`shared::item::CalendarItem`]) and runs
+//! its unified commands ([`shared::run`]) on io-pim's contract, which each
+//! library binds itself to: [`config::pim`] turns the blocks of an account
+//! into endpoints, and [`client::Client`] holds them.
 //!
 //! Six backends sit behind it, each behind its own cargo feature: caldav
 //! over io-webdav, jmap over io-jmap, gcal over io-gcal, msgraph over
 //! io-msgraph, vdir over io-vdir and pimdir over io-pimdir. Each protocol
-//! module carries a backend submodule adapting that library to the unified
-//! surface.
+//! module but jmap, which has none, carries the raw commands of its
+//! library.
 //!
 //! ### The capability union
 //!
 //! The unified API is the union of what the backends serve, not their
-//! least common denominator. [`capability`] declares, in one table per
-//! backend compiled into every build, each unified capability at `full`,
+//! least common denominator. Each library declares, and [`capability`]
+//! completes, each unified capability of its backend at `full`,
 //! `partial`, `server` or `none`, named after the unified command it stands
 //! for, `<noun>.<verb>`, or `<noun>.<verb>.<argument>` for a flag a backend
 //! may not serve (`event.add`, `event.delete.if-match`,
@@ -72,8 +82,8 @@
 //! stashing whatever the projection neither manages nor mints so it
 //! survives a round-trip. A JMAP event is JSCalendar, which ical-rs
 //! converts both ways losslessly, a series carrying its overrides in
-//! itself, so the jmap module's own projection strips the JMAP envelope
-//! and refuses a document that is not one event. The policy is written
+//! itself, so io-jmap's projection strips the JMAP envelope and refuses a
+//! document that is not one event. The policy is written
 //! down in cairn/spec/projection.md, Graph's limits in
 //! cairn/spec/backends.md.
 //!
@@ -212,17 +222,17 @@
 //! why the README documents no per-command usage.
 
 mod account;
+mod app;
 mod backend;
 #[cfg(feature = "caldav")]
 mod caldav;
 mod capability;
 mod cli;
+mod client;
 mod config;
 mod error;
 #[cfg(feature = "gcal")]
 mod gcal;
-#[cfg(feature = "jmap")]
-mod jmap;
 mod json_schema;
 mod mcp;
 #[cfg(feature = "msgraph")]
@@ -230,22 +240,12 @@ mod msgraph;
 #[cfg(feature = "pimdir")]
 mod pimdir;
 mod repl;
-#[cfg(all(
-    test,
-    any(
-        feature = "caldav",
-        feature = "jmap",
-        feature = "gcal",
-        feature = "msgraph"
-    )
-))]
-mod script;
 mod session;
 mod shared;
 #[cfg(feature = "vdir")]
 mod vdir;
 
-use std::process;
+use std::{path::Path, process};
 
 use anyhow::Result;
 use clap::CommandFactory;
@@ -256,15 +256,10 @@ use pimalaya_cli::{
     printer::StdoutPrinter,
     welcome::{is_wanted, shipped_sample},
 };
-use pimalaya_config::toml::{ConfigMissingError, TomlConfig};
+use pimalaya_config::toml::ConfigMissingError;
 use simd_cpu::SimdCpu;
 
-use crate::{
-    cli::Cli,
-    config::Config,
-    error::ErrorCode,
-    session::{Session, SessionAccount},
-};
+use crate::{cli::Cli, config::Config, error::code::ErrorCode, session::Session};
 
 fn main() {
     // NOTE: the base64 and quoted-printable codecs read the installed CPU
@@ -283,7 +278,8 @@ fn main() {
         && is_wanted(&printer)
     {
         let sample = shipped_sample("calendula");
-        let welcome = cli::welcome(&missing.path, &config_paths, sample.as_deref());
+        let path = Path::new(&missing.path);
+        let welcome = cli::welcome(path, &config_paths, sample.as_deref());
         eprint!("{welcome}");
         process::exit(EXIT_FAILURE);
     }
@@ -295,24 +291,18 @@ fn main() {
 fn execute(cli: Cli, printer: &mut StdoutPrinter) -> Result<()> {
     Logger::try_init(&cli.log)?;
 
-    let account = SessionAccount {
-        config_paths: &cli.config.paths,
-        name: cli.account.name.as_deref(),
-        backend: cli.backend,
-    };
+    let config_paths = &cli.config.paths;
 
     let Some(cmd) = cli.cmd else {
         let config_missing = || {
-            let config = Config::load(account.config_paths);
+            let config = Config::load(config_paths);
             config.err().filter(|err| err.is::<ConfigMissingError>())
         };
         return meet_bare_invocation(printer, Cli::command(), config_missing);
     };
 
-    let mut session = Session {
-        account,
-        ..Default::default()
-    };
-
-    cmd.execute(printer, &mut session)
+    let mut session = Session::new(config_paths, cli.account.name.as_deref(), cli.backend);
+    let result = cmd.execute(printer, &mut session);
+    session.close();
+    result
 }

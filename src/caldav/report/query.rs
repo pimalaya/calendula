@@ -6,17 +6,16 @@
 use anyhow::Result;
 use chrono::NaiveDate;
 use clap::Parser;
-use io_webdav::rfc4918::{escape_attr, escape_text};
+use io_webdav::{
+    client::WebdavRun,
+    rfc4918::{escape_attr, escape_text},
+};
 use jiff::tz::TimeZone;
 use pimalaya_cli::printer::Printer;
 
 use crate::{
-    caldav::{
-        backend::unreadable_row,
-        client::CaldavClient,
-        report::entries::{CaldavItemEntriesOutput, EntryRow},
-    },
-    error::partial_when,
+    caldav::{client::CaldavClient, report::entries::CaldavItemEntriesOutput},
+    error::item::partial_when,
     shared::{event::list::local_zone, item::CalendarTimeRange},
 };
 
@@ -74,16 +73,13 @@ pub struct CaldavReportQueryCommand {
 }
 
 impl CaldavReportQueryCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CaldavClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: CaldavClient) -> Result<()> {
         let filter = self.comp_filter(&local_zone())?;
-        let ok = client.list_items(&self.calendar_id, &filter)?;
+        let ok = client
+            .app
+            .caldav_item_list(client.session, &self.calendar_id, &filter)?;
 
-        let output = CaldavItemEntriesOutput {
-            rows: ok.items.into_iter().map(EntryRow::from).collect(),
-            truncated: ok.truncated,
-            errors: ok.unreadable.into_iter().map(unreadable_row).collect(),
-        };
-
+        let output = CaldavItemEntriesOutput::listed(ok);
         printer.out(&output)?;
         partial_when(&output.errors)
     }
@@ -159,7 +155,7 @@ mod tests {
     use clap::Parser;
     use jiff::tz::TimeZone;
 
-    use super::CaldavReportQueryCommand;
+    use crate::caldav::report::query::CaldavReportQueryCommand;
 
     fn filter(args: &[&str]) -> String {
         let argv = ["query", "cal"].iter().chain(args);

@@ -1,81 +1,71 @@
 //! # Google Calendar client
 //!
-//! calendula's wrapper around [`io_gcal`]'s std client, building a connected
-//! client from a [`GcalConfig`].
+//! What a `gcal` command runs on: the App and io-gcal's [`GcalSession`] of
+//! the account's Google backend, opened by the session of the run
+//! (`crate::session`) and lent for one command; and what the commands read
+//! of a refusal.
 //!
-//! Resolves the bearer token, running its command when it is one, then opens
-//! the TLS connection through pimalaya-stream and the proxy the account
-//! names. There is no discovery step: the Calendar API lives at one
-//! well-known base URL.
+//! There is no discovery step: the Calendar API lives at one well-known
+//! base URL, and the connection opens at the first request, through the
+//! proxy the account names.
 
-use std::{
-    ops::{Deref, DerefMut},
-    path::PathBuf,
-    time::Duration,
-};
+use core::error::Error;
 
-use anyhow::{Result, anyhow};
-use io_gcal::v3::{
-    client::{GcalClientStd, GcalClientStdError},
-    query::append_query_pairs,
-    send::{GCAL_API_BASE, GcalApiError, GcalSend, GcalSendError, gcal_api_url},
+use anyhow::Result;
+use io_free::run::Run;
+use io_gcal::{
+    pim::GcalPimConfig,
+    v3::{
+        client::GcalSession,
+        send::{GcalSendError, gcal_api_url, gcal_request, gcal_request_json, gcal_send},
+    },
 };
-use pimalaya_config::secret::SecretResolver;
-use pimalaya_stream::{
-    stream::{Stream, TlsConnectOptions},
-    tls::Tls,
-};
-use secrecy::ExposeSecret;
-use serde::Serialize;
+use io_http::{rfc3986::query::http_query_append, rfc9110::request::HttpRequest};
+use io_pim::error::PimError;
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
-use url::Url;
 
 use crate::{
     account::context::Account,
-    cli::resolve_account,
-    config::{GcalConfig, ProxyConfig, default_gcal_alpn},
-    error::{ErrorCode, recoded},
+    app::App,
+    error::{code::ErrorCode, pim},
+    shared::refusal::Refusal,
 };
 
-/// How long a read waits for the Calendar API, as io-gcal's own connect
-/// waits.
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// A connected client bundled with the merged runtime [`Account`].
-pub struct GcalClient {
-    inner: GcalClientStd,
+/// The Calendar client every command runs against.
+pub struct GcalClient<'a> {
+    /// The catalogue io-gcal's commands run on.
+    pub app: &'a mut App<'static>,
+    /// The session they are lent: the token and the connections.
+    pub session: &'a mut GcalSession,
     /// The name of the account the client runs for.
-    pub name: String,
-    /// The account the protocol-specific subcommands take defaults from.
-    pub account: Account,
+    pub name: &'a str,
+    /// The account the commands take defaults from.
+    pub account: &'a Account,
 }
 
-impl GcalClient {
-    /// Wraps an already-connected client.
-    pub fn new(inner: GcalClientStd, name: String, account: Account) -> Self {
-        Self {
-            inner,
-            name,
-            account,
-        }
+impl GcalClient<'_> {
+    /// What the Calendar API answers `request`, parsed as `T`, the
+    /// passthrough of the commands io-gcal does not cover.
+    pub fn raw<T: DeserializeOwned>(&mut self, request: HttpRequest) -> Result<T, GcalSendError> {
+        let Self { app, session, .. } = self;
+        app.run(|io| session.run(io, async |http, _| gcal_send(http, request).await))
     }
-}
 
-impl GcalClient {
     /// The resource at `segments` under the Calendar API, as Google sent
     /// it.
     pub fn raw_get(&mut self, segments: &[&str]) -> Result<Value> {
         let url = gcal_api_url(segments)?;
-        let send = GcalSend::<Value>::get(&self.inner.auth, url);
-        Ok(self.inner.run(send)?.response)
+        let request = gcal_request(&self.session.http_auth, "GET", url)?;
+        Ok(self.raw(request)?)
     }
 
     /// What the Calendar API answers a `POST` of `body` to `segments`, as
     /// Google sent it.
     pub fn raw_post<B: Serialize>(&mut self, segments: &[&str], body: &B) -> Result<Value> {
         let url = gcal_api_url(segments)?;
-        let send = GcalSend::<Value>::post_json(&self.inner.auth, url, body)?;
-        Ok(self.inner.run(send)?.response)
+        let request = gcal_request_json(&self.session.http_auth, "POST", url, body, None)?;
+        Ok(self.raw(request)?)
     }
 
     /// Every item of the listing at `segments` under the Calendar API,
@@ -84,7 +74,7 @@ impl GcalClient {
     /// page leaving the key out holding none.
     pub fn raw_items<P: Serialize>(&mut self, segments: &[&str], params: &P) -> Result<Vec<Value>> {
         let mut base = gcal_api_url(segments)?;
-        append_query_pairs(&mut base, params);
+        http_query_append(&mut base, params).map_err(GcalSendError::from)?;
 
         let mut items = Vec::new();
         let mut page_token: Option<String> = None;
@@ -96,8 +86,8 @@ impl GcalClient {
                 url.query_pairs_mut().append_pair("pageToken", token);
             }
 
-            let send = GcalSend::<Map<String, Value>>::get(&self.inner.auth, url);
-            let mut page = self.inner.run(send)?.response;
+            let request = gcal_request(&self.session.http_auth, "GET", url)?;
+            let mut page: Map<String, Value> = self.raw(request)?;
 
             if let Some(Value::Array(page_items)) = page.remove("items") {
                 items.extend(page_items);
@@ -111,192 +101,164 @@ impl GcalClient {
     }
 }
 
-impl Deref for GcalClient {
-    type Target = GcalClientStd;
+/// The code of a Calendar refusal in an error chain, the one io-gcal's
+/// binding gives a refused capability.
+pub fn refusal_code(cause: &(dyn Error + 'static)) -> Option<ErrorCode> {
+    let err = cause.downcast_ref::<GcalSendError>()?;
+    pim::code(GcalPimConfig::error_code(err))
+}
 
-    fn deref(&self) -> &Self::Target {
-        &self.inner
+/// `err`, a failure of the binding, in the words of calendula: the option
+/// or the command a user answers it with.
+pub fn worded(mut err: PimError) -> PimError {
+    const ASK: &str = "ask to mail nobody or leave the choice out";
+    const PAINT: &str = "set it with an update";
+
+    if let Some(text) = err.text.strip_suffix(ASK) {
+        err.text = format!("{text}give --send-updates none or leave it out");
     }
-}
 
-impl DerefMut for GcalClient {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
+    let id = err.text.strip_prefix("Calendar `");
+    let id = id.and_then(|text| text.split('`').next());
+    if let Some(id) = id
+        && err.text.contains(PAINT)
+    {
+        let paint = format!("set it with `calendar update {id} -C <COLOR>`");
+        err.text = err.text.replace(PAINT, &paint);
     }
-}
 
-/// Loads the configuration, picks the active account, then connects.
-///
-/// Bails when the account carries no `[gcal]` block.
-pub fn build_gcal_client(
-    config_paths: &[PathBuf],
-    account_name: Option<&str>,
-) -> Result<GcalClient> {
-    let (config, name, mut account_config) = resolve_account(config_paths, account_name)?;
-
-    let gcal_config = account_config
-        .gcal
-        .take()
-        .ok_or_else(|| anyhow!("Google Calendar configuration is missing for account `{name}`"))?;
-
-    let account = Account::from(config).merge(Account::from(account_config));
-    let inner = connect(&gcal_config, &mut SecretResolver::new())?;
-
-    Ok(GcalClient::new(inner, name, account))
-}
-
-/// Opens a connected Google Calendar client, resolving the bearer token
-/// through `resolver` so a command another backend of the same account
-/// names too is spawned once.
-pub fn connect(config: &GcalConfig, resolver: &mut SecretResolver) -> Result<GcalClientStd> {
-    let token = resolver.resolve(config.auth.token.clone())?;
-    let proxy = ProxyConfig::resolve(config.proxy.clone(), resolver)?;
-
-    // NOTE: io-gcal's own connect takes no proxy, so the stream is opened
-    // here as it opens it, through the proxy the account names.
-    let url = Url::parse(GCAL_API_BASE)?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| anyhow!("The Calendar API base `{url}` has no host"))?;
-    let options = TlsConnectOptions {
-        tls: build_tls(config),
-        proxy,
-        ..Default::default()
-    };
-
-    let stream = Stream::connect_tls(host, url.port().unwrap_or(443), options)?;
-    stream.set_read_timeout(Some(READ_TIMEOUT))?;
-
-    Ok(GcalClientStd::new(stream, token.expose_secret()))
-}
-
-/// The TLS profile the backend connects with.
-///
-/// The account's `gcal.alpn` wins, else [`default_gcal_alpn`] pins the
-/// HTTP/1.1 io-http is the only client for.
-fn build_tls(config: &GcalConfig) -> Tls {
-    let alpn = config.alpn.clone().unwrap_or_else(default_gcal_alpn);
-    config.tls.clone().into_tls(alpn)
-}
-
-/// The code of a Calendar refusal in an error chain: [`google_code`]'s,
-/// else a 412 `precondition-failed`.
-pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
-    let GcalClientStdError::Send(GcalSendError::Api(err)) =
-        cause.downcast_ref::<GcalClientStdError>()?
-    else {
-        return None;
-    };
-
-    match err.status {
-        412 => Some(ErrorCode::PreconditionFailed),
-        _ => google_code(err),
-    }
-}
-
-/// The failure of a request naming one event: a 404 or a 410 is
-/// `event-not-found`, the event gone or never there.
-pub fn item_refusal(err: GcalClientStdError) -> anyhow::Error {
-    match &err {
-        GcalClientStdError::Send(send) if matches!(send.status(), Some(404 | 410)) => {
-            recoded(ErrorCode::EventNotFound, err)
-        }
-        _ => err.into(),
-    }
-}
-
-/// The failure of an event write (`events.insert`, `events.import`,
-/// `events.update`) answered 400, coded `event-invalid`: calendula builds
-/// every parameter of that request, so a 400 refuses the event it sends,
-/// a field missing or a value Google does not take. The answer is handed
-/// back otherwise.
-pub fn invalid_event(err: GcalClientStdError) -> Result<anyhow::Error, GcalClientStdError> {
-    match &err {
-        GcalClientStdError::Send(send) if send.status() == Some(400) => {
-            Ok(recoded(ErrorCode::EventInvalid, err))
-        }
-        _ => Err(err),
-    }
-}
-
-/// The code of a Google refusal: a 429, or a 403 naming a rate limit or a
-/// quota ([`throttles`]), is `rate-limited`; any other 403 is
-/// `permission-denied`.
-///
-/// Neverest's (neverest/src/throttle.rs), which reads it after its waits,
-/// calendula taking none.
-fn google_code(err: &GcalApiError) -> Option<ErrorCode> {
-    match err.status {
-        429 => Some(ErrorCode::RateLimited),
-        403 if throttles(err) => Some(ErrorCode::RateLimited),
-        403 => Some(ErrorCode::PermissionDenied),
-        _ => None,
-    }
-}
-
-/// Whether a 403 throttles, the part of neverest's `google_refusal` a 403
-/// reaches: a reason or a wording naming a rate limit or a quota, per
-/// minute or per day, a missing credential's daily limit aside.
-fn throttles(err: &GcalApiError) -> bool {
-    let has_reason = |reason: &str| {
-        err.reasons
-            .iter()
-            .chain(&err.detail_reasons)
-            .any(|r| r == reason)
-    };
-
-    let mut text = err.message.clone();
-    for reason in err.reasons.iter().chain(&err.detail_reasons) {
-        text.push(' ');
-        text.push_str(reason);
-    }
-    let squeezed = squeeze(&text);
-
-    let rate = err.google_status.as_deref() == Some("RESOURCE_EXHAUSTED")
-        || [
-            "rateLimitExceeded",
-            "userRateLimitExceeded",
-            "quotaExceeded",
-            "RATE_LIMIT_EXCEEDED",
-        ]
-        .iter()
-        .any(|reason| has_reason(reason))
-        || squeezed.contains("ratelimitexceeded")
-        || squeezed.contains("quotaexceeded");
-
-    let daily = has_reason("dailyLimitExceeded")
-        || ((squeezed.contains("dailylimit") || squeezed.contains("perday"))
-            && !squeezed.contains("unauthenticated"));
-    let minute = squeezed.contains("perminute") || squeezed.contains("per100seconds");
-
-    daily || minute || rate
-}
-
-/// The ASCII letters and digits of a text, lowercased.
-fn squeeze(text: &str) -> String {
-    text.chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
+    err
 }
 
 /// The refusal of a Calendar API error in a chain, for the `gcal`
 /// commands: the status, the first reason and the message Google
 /// answered.
-pub(crate) fn refusal(
-    cause: &(dyn std::error::Error + 'static),
-) -> Option<crate::shared::refusal::Refusal> {
-    let GcalClientStdError::Send(GcalSendError::Api(err)) =
-        cause.downcast_ref::<GcalClientStdError>()?
-    else {
-        return None;
-    };
+pub fn refusal(cause: &(dyn Error + 'static)) -> Option<Refusal> {
+    let err = cause.downcast_ref::<GcalSendError>()?.api()?;
 
-    Some(crate::shared::refusal::Refusal {
+    Some(Refusal {
         status: Some(err.status),
         reason: err.reasons.first().cloned(),
         message: err.message.clone(),
         code: None,
         retry_after: err.retry_after.map(|delay| delay.as_secs()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use io_gcal::v3::{rest::events::GcalEvent, send::GcalApiError};
+    use io_pim::{collection::PimItem, error::PimErrorCode};
+    use serde_json::json;
+
+    use crate::{
+        gcal::client::*,
+        shared::{
+            event::{Event, expand},
+            item::CalendarItem,
+        },
+    };
+
+    /// The item io-gcal's binding lists for the event `value` Google
+    /// answers.
+    fn item(value: Value) -> CalendarItem {
+        let event: GcalEvent = serde_json::from_value(value).unwrap();
+        CalendarItem::from(PimItem {
+            id: event.id.clone().unwrap_or_default(),
+            collection: String::from("primary"),
+            contents: Some(event.to_ical_series(&[]).into_bytes()),
+            ..Default::default()
+        })
+    }
+
+    /// The iCalendar an event of Google becomes projects as one a server
+    /// keeps.
+    #[test]
+    fn an_event_of_google_feeds_the_shared_projection() {
+        let events = Event::project(&item(json!({
+            "id": "event-1",
+            "summary": "Stand-up",
+            "start": { "dateTime": "2026-08-14T09:00:00Z" },
+            "end": { "dateTime": "2026-08-14T10:00:00Z" },
+        })));
+
+        let [event] = &events[..] else {
+            panic!("{events:?}");
+        };
+        assert_eq!((&*event.id, &*event.calendar_id), ("event-1", "primary"));
+        assert_eq!(event.summary.as_deref(), Some("Stand-up"));
+        assert_eq!(event.start.as_deref(), Some("2026-08-14T09:00:00Z"));
+        assert_eq!(event.end.as_deref(), Some("2026-08-14T10:00:00Z"));
+    }
+
+    /// A weekly series at 09:00 in Paris read from a calendar in UTC keeps
+    /// 09:00 across the daylight-saving change, as Google expands it.
+    #[test]
+    fn a_zoned_series_keeps_its_wall_time_across_dst() {
+        let item = item(json!({
+            "id": "w",
+            "status": "confirmed",
+            "iCalUID": "w@example.org",
+            "start": { "dateTime": "2027-03-15T08:00:00Z", "timeZone": "Europe/Paris" },
+            "end": { "dateTime": "2027-03-15T08:30:00Z", "timeZone": "Europe/Paris" },
+            "recurrence": ["RRULE:FREQ=WEEKLY;COUNT=3"],
+        }));
+
+        let events = expand::occurrences(&item, None).unwrap().into_iter();
+        let starts = Vec::from_iter(events.filter_map(|event| event.start));
+        assert_eq!(
+            starts,
+            [
+                "2027-03-15T09:00:00+01:00",
+                "2027-03-22T09:00:00+01:00",
+                "2027-03-29T09:00:00+02:00",
+            ]
+        );
+    }
+
+    /// A refused `gcal` command is coded as the unified ones are.
+    #[test]
+    fn a_refused_command_carries_its_code() {
+        let code = |status: u16, reason: &str| {
+            let refused = GcalApiError {
+                status,
+                reasons: vec![reason.to_owned()],
+                ..Default::default()
+            };
+            refusal_code(&GcalSendError::Api(Box::new(refused)))
+        };
+
+        let denied = Some(ErrorCode::PermissionDenied);
+        assert_eq!(code(403, "insufficientPermissions"), denied);
+        let limited = Some(ErrorCode::RateLimited);
+        assert_eq!(code(403, "rateLimitExceeded"), limited);
+        assert_eq!(code(429, ""), limited);
+        let stale = Some(ErrorCode::PreconditionFailed);
+        assert_eq!(code(412, "conditionNotMet"), stale);
+        assert_eq!(code(500, "backendError"), None);
+    }
+
+    /// A refusal names the option or the command answering it.
+    #[test]
+    fn a_refusal_names_the_option_answering_it() {
+        let worded = |text: &str| worded(PimError::new(PimErrorCode::Backend, text)).text;
+
+        assert_eq!(
+            worded(
+                "Cannot mail the attendees of an event organized by a@b.c: Google imports it and \
+                 mails nobody; ask to mail nobody or leave the choice out"
+            ),
+            "Cannot mail the attendees of an event organized by a@b.c: Google imports it and \
+             mails nobody; give --send-updates none or leave it out"
+        );
+        assert_eq!(
+            worded(
+                "Calendar `x` was created without its colour; set it with an update rather than \
+                 creating it again"
+            ),
+            "Calendar `x` was created without its colour; set it with \
+             `calendar update x -C <COLOR>` rather than creating it again"
+        );
+        assert_eq!(worded("HTTP 500"), "HTTP 500");
+    }
 }

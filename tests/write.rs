@@ -13,7 +13,7 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 const EVENT: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n\
@@ -69,11 +69,11 @@ fn every_write_receipt_says_whether_it_is_queued() {
 
     let event = EVENT.replace("Standup", "Retro");
     let updated = json(&run(home, &["--json", "event", "update", &id, &event]), 0);
-    assert_eq!(updated, serde_json::json!({ "id": id, "queued": false }));
+    assert_eq!(updated, json!({ "id": id, "queued": false }));
 
     let args = ["--json", "calendar", "create", "Work", "--id", "work"];
     let created = json(&run(home, &args), 0);
-    let expected = serde_json::json!({ "id": "work", "name": "Work", "queued": false });
+    let expected = json!({ "id": "work", "name": "Work", "queued": false });
     assert_eq!(created, expected);
 }
 
@@ -118,7 +118,7 @@ fn a_build_written_to_a_file_names_its_size() {
         ),
         0,
     );
-    assert_eq!(saved, serde_json::json!({ "path": target, "size": size }));
+    assert_eq!(saved, json!({ "path": target, "size": size }));
 }
 
 /// `calendar create` takes a name alone, the vdir directory named after
@@ -131,7 +131,7 @@ fn the_calendar_commands_take_the_calendar_as_an_argument() {
     let home = home.path();
 
     let created = json(&run(home, &["--json", "calendar", "create", "Work"]), 0);
-    let expected = serde_json::json!({ "id": "Work", "name": "Work", "queued": false });
+    let expected = json!({ "id": "Work", "name": "Work", "queued": false });
     assert_eq!(created, expected);
     assert!(home.join("Work").is_dir());
 
@@ -160,10 +160,7 @@ fn the_calendar_commands_take_the_calendar_as_an_argument() {
         "--json", "calendar", "update", "Work", "-n", "Job", "-C", "#ff0000",
     ];
     let updated = json(&run(home, &args), 0);
-    assert_eq!(
-        updated,
-        serde_json::json!({ "id": "Work", "queued": false })
-    );
+    assert_eq!(updated, json!({ "id": "Work", "queued": false }));
     let name = fs::read_to_string(home.join("Work").join("displayname")).unwrap();
     assert_eq!(name.trim(), "Job");
 

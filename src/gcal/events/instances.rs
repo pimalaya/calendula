@@ -8,7 +8,7 @@ use std::fmt;
 use anyhow::Result;
 use chrono::NaiveDate;
 use clap::Parser;
-use io_gcal::v3::rest::events::instances::GcalEventInstancesParams;
+use io_gcal::v3::rest::events::instances::GcalEventInstanceListParams;
 use pimalaya_cli::{
     listing::{Listing, ListingPage},
     printer::Printer,
@@ -72,7 +72,7 @@ impl GcalInstancesCommand {
         let time_min = range.start.as_deref().map(render::rfc3339);
         let time_max = range.end.as_deref().map(render::rfc3339);
 
-        let params = GcalEventInstancesParams {
+        let params = GcalEventInstanceListParams {
             time_min: time_min.as_deref(),
             time_max: time_max.as_deref(),
             show_deleted: self.show_deleted,
@@ -87,7 +87,7 @@ impl GcalInstancesCommand {
         ];
         let instances = client.raw_items(&segments, &params)?;
 
-        let mut listing = Listing::new(&client.name, Some("gcal"));
+        let mut listing = Listing::new(client.name, Some("gcal"));
         listing.head("Calendar", &calendar_id);
         listing.head("Event", &self.event_id);
         let nouns = ["instance", "instances"];
@@ -131,7 +131,7 @@ impl fmt::Display for GcalInstancesOutput {
 mod tests {
     use serde_json::json;
 
-    use super::*;
+    use crate::gcal::events::instances::*;
 
     /// The instances print as Google sent them, the time pairs nested as
     /// Google nests them, the text reading a timestamp or a date.

@@ -12,6 +12,9 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use io_vdir::item::VdirItemKind;
+use pimalaya_cli::session;
+
+use crate::error::code::ErrorCode;
 
 /// Positional item source shared by `item add` and `item update`.
 #[derive(Debug, Parser)]
@@ -28,7 +31,7 @@ impl ItemInputArg {
     /// taken as literal item contents.
     pub fn read(self) -> Result<Vec<u8>> {
         if self.input == "-" {
-            pimalaya_cli::session::check_stdin(crate::error::ErrorCode::StdinTaken)?;
+            session::check_stdin(ErrorCode::StdinTaken)?;
             let mut buf = Vec::new();
             stdin()
                 .read_to_end(&mut buf)

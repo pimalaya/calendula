@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_webdav::rfc4791::calendar::CaldavCalendar;
+use io_webdav::{client::WebdavRun, rfc4791::calendar::CaldavCalendar};
 use pimalaya_cli::printer::Printer;
 
 use crate::{caldav::client::CaldavClient, shared::receipt::IdReceipt};
@@ -45,7 +45,7 @@ pub struct CaldavMkcalendarCommand {
 }
 
 impl CaldavMkcalendarCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CaldavClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: CaldavClient) -> Result<()> {
         let calendar = CaldavCalendar {
             id: self.id.clone(),
             display_name: self.name,
@@ -56,7 +56,9 @@ impl CaldavMkcalendarCommand {
             ..Default::default()
         };
 
-        client.create_calendar(&calendar)?;
+        client
+            .app
+            .caldav_calendar_create(client.session, &calendar)?;
 
         printer.out(IdReceipt {
             id: self.id,

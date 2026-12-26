@@ -10,7 +10,8 @@ use pimalaya_cli::{printer::Printer, sanitize};
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::{capability::Capability, shared::client::CalendarClient};
+use crate::client::Client;
+use io_pim::capability::PimCapability;
 
 /// Create a new calendar.
 ///
@@ -47,17 +48,18 @@ pub struct CalendarCreateCommand {
 }
 
 impl CalendarCreateCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: &mut CalendarClient) -> Result<()> {
-        let mut capabilities = vec![Capability::CalendarCreate];
+    pub fn execute(self, printer: &mut impl Printer, client: &mut Client) -> Result<()> {
+        let mut capabilities = vec![PimCapability::CalendarCreate];
         if self.id.is_some() {
-            capabilities.push(Capability::CalendarCreateId);
+            capabilities.push(PimCapability::CalendarCreateId);
         }
         if self.description.is_some() {
-            capabilities.push(Capability::CalendarDescription);
+            capabilities.push(PimCapability::CalendarUpdateDescription);
         }
         if self.color.is_some() {
-            capabilities.push(Capability::CalendarColor);
+            capabilities.push(PimCapability::CalendarUpdateColor);
         }
+        #[cfg(feature = "pimdir")]
         client.check_new_calendar(self.id.as_deref().unwrap_or(&self.name))?;
         client.require(&capabilities)?;
 

@@ -4,11 +4,12 @@
 
 use anyhow::Result;
 use clap::Parser;
+use io_vdir::client::VdirRun;
 use pimalaya_cli::printer::Printer;
 
 use crate::{
     shared::receipt::IdReceipt,
-    vdir::client::{VdirClient, check_item_absent},
+    vdir::client::{VdirClient, error},
 };
 
 /// Move an item from one collection into another.
@@ -28,11 +29,14 @@ pub struct VdirItemMoveCommand {
 }
 
 impl VdirItemMoveCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: VdirClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, mut client: VdirClient) -> Result<()> {
         let source = client.collection_path(&self.source)?;
         let target = client.collection_path(&self.target)?;
-        check_item_absent(&client, &target, &self.target, &self.id, "move")?;
-        client.move_item(source, target, &self.id)?;
+        client.check_item_absent(&target, &self.target, &self.id, "move")?;
+        client
+            .app
+            .vdir_item_move(&source, &target, &self.id)
+            .map_err(error)?;
 
         printer.out(IdReceipt {
             id: self.id,

@@ -14,6 +14,7 @@ use std::{
     io::Write,
     path::Path,
     process::{Command, Output, Stdio},
+    slice,
 };
 
 use serde_json::{Value, json};
@@ -419,7 +420,7 @@ fn a_call_answers_the_payload_its_output_schema_describes() {
 }
 
 /// `account_capability` answers one row per capability, each naming the
-/// backend serving it, as its output schema describes.
+/// backend serving it in `backends`, as its output schema describes.
 #[test]
 fn account_capability_answers_one_row_per_capability() {
     let home = account();
@@ -432,7 +433,7 @@ fn account_capability_answers_one_row_per_capability() {
     let schema = &tool(&responses[0], "account_capability")["outputSchema"];
     let row = &schema["$defs"]["AccountCapability"];
     let required = row["required"].as_array().unwrap();
-    assert!(required.contains(&json!("backend")), "{schema}");
+    assert!(required.contains(&json!("backends")), "{schema}");
 
     let result = &responses[1]["result"];
     assert_ne!(result["isError"], true, "{result}");
@@ -443,7 +444,7 @@ fn account_capability_answers_one_row_per_capability() {
 
     let rows = content["capabilities"].as_array().unwrap();
     let row = rows.iter().find(|row| row["name"] == "event.list").unwrap();
-    assert_eq!(row["backend"], "vdir", "{content}");
+    assert_eq!(row["backends"], json!(["vdir"]), "{content}");
     assert_eq!(row["level"], "full", "{content}");
 }
 
@@ -607,11 +608,7 @@ fn a_calendar_holding_an_invitation_needs_allow_send_to_go() {
     let home = account();
     let delete = call(1, "calendar_delete", json!({ "calendar": "personal" }));
 
-    let responses = serve(
-        home.path(),
-        &["--allow-write"],
-        std::slice::from_ref(&delete),
-    );
+    let responses = serve(home.path(), &["--allow-write"], slice::from_ref(&delete));
     assert_eq!(report(&responses[0])["code"], "sending-closed");
     let error = refusal(&responses[0]);
     assert!(error.contains("--allow-send"), "{error}");

@@ -27,10 +27,10 @@ use io_pimdir::{
 use pimalaya_cli::{error::CodedError, printer::Printer};
 
 use crate::{
-    error::{ErrorCode, ItemError},
+    error::{code::ErrorCode, item::ItemError},
     pimdir::{
-        backend::PimdirBackend,
-        client::store_error,
+        client::PimdirClient,
+        error::{failure, refusal},
         queue::{
             cancel::PimdirQueueCancelCommand,
             list::{PimdirQueueListCommand, PimdirQueueRow},
@@ -57,35 +57,26 @@ pub enum PimdirQueueCommand {
 }
 
 impl PimdirQueueCommand {
-    pub fn execute(self, printer: &mut impl Printer, backend: PimdirBackend) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: PimdirClient) -> Result<()> {
         match self {
-            Self::List(cmd) => cmd.execute(printer, backend),
-            Self::Show(cmd) => cmd.execute(printer, backend),
-            Self::Cancel(cmd) => cmd.execute(printer, backend),
+            Self::List(cmd) => cmd.execute(printer, client),
+            Self::Show(cmd) => cmd.execute(printer, client),
+            Self::Cancel(cmd) => cmd.execute(printer, client),
         }
     }
 }
 
-impl PimdirBackend {
+impl PimdirClient<'_> {
     /// The store's identity, its id and incarnation (pimdir STORAGE §4.5),
     /// which a listed row's handle names.
-    pub(crate) fn store_identity(&self) -> Result<PimdirStoreIdentity> {
-        let cursor = self
-            .client
-            .reader
-            .change_cursor()
-            .map_err(|err| store_error(err, "Read the pimdir store identity"))?;
-
-        Ok(PimdirStoreIdentity {
-            store_id: cursor.store_id,
-            incarnation: cursor.incarnation,
-        })
+    pub fn store_identity(&self) -> Result<PimdirStoreIdentity> {
+        self.session.store_identity().map_err(failure)
     }
 
     /// The handle `given` names under this store: as given when it names a
     /// store, a bare id named under this store's identity, as `pimdir queue
     /// list` prints its handle.
-    pub(crate) fn named(&self, given: &PimdirActionHandle) -> Result<PimdirActionHandle> {
+    pub fn named(&self, given: &PimdirActionHandle) -> Result<PimdirActionHandle> {
         if given.store.is_some() {
             return Ok(given.clone());
         }
@@ -118,7 +109,7 @@ impl PimdirBackend {
     /// `action-malformed` for each row whose payload does not decode,
     /// listed beside the others with its error until the store's owner
     /// parks it (pimdir STORAGE §15.4).
-    pub(crate) fn pending_rows(
+    pub fn pending_rows(
         &self,
         calendar: Option<&str>,
     ) -> Result<(Vec<PimdirQueueRow>, Vec<ItemError>)> {
@@ -127,14 +118,14 @@ impl PimdirBackend {
         let mut errors = Vec::new();
 
         for collection in self.queue_calendars(calendar)? {
-            let pending = match self.client.reader.pending_actions(&collection) {
+            let pending = match self.session.reader.pending_actions(&collection) {
                 Ok(pending) => pending,
                 Err(err @ PimdirError::Action(_)) => {
                     let context = format!("Decode the pimdir queue of calendar `{collection}`");
-                    errors.push(ItemError::new(None, &store_error(err, context)));
+                    errors.push(ItemError::new(None, &refusal(err, context)));
                     continue;
                 }
-                Err(err) => return Err(store_error(err, "Read the pimdir queue")),
+                Err(err) => return Err(refusal(err, "Read the pimdir queue")),
             };
 
             for queued in pending {
@@ -162,7 +153,7 @@ impl PimdirBackend {
     /// The queue row `handle` names, pending or parked in `collection`, as
     /// `pimdir queue list` prints it, refused `row-not-found` when the
     /// queue holds it no more.
-    pub(crate) fn listed_row(
+    pub fn listed_row(
         &self,
         handle: &PimdirActionHandle,
         collection: &str,
@@ -175,10 +166,10 @@ impl PimdirBackend {
 
         let identity = self.store_identity()?;
         let pending = self
-            .client
+            .session
             .reader
             .pending_actions(collection)
-            .map_err(|err| store_error(err, format!("Read queue row {handle}")))?;
+            .map_err(|err| refusal(err, format!("Read queue row {handle}")))?;
 
         match pending.into_iter().find(|queued| queued.id == handle.id) {
             Some(queued) => Ok(self.pending_row(&identity, queued)),
@@ -212,22 +203,22 @@ impl PimdirBackend {
 
     /// The summary of the event `seq` of `collection`, `None` when the
     /// store holds no such event or it has none.
-    pub(crate) fn summary(&self, collection: &str, seq: i64) -> Option<String> {
+    pub fn summary(&self, collection: &str, seq: i64) -> Option<String> {
         let item = self.item(collection, &seq.to_string()).ok()?;
         title(item.summary?)
     }
 
     /// The rows the store's owner parked in `calendar`, or in every
     /// calendar of the account, in append order.
-    pub(crate) fn parked_rows(&self, calendar: Option<&str>) -> Result<Vec<PimdirQueueRow>> {
+    pub fn parked_rows(&self, calendar: Option<&str>) -> Result<Vec<PimdirQueueRow>> {
         let calendars = self.queue_calendars(calendar)?;
         let identity = self.store_identity()?;
 
         Ok(self
-            .client
+            .session
             .reader
             .parked_actions()
-            .map_err(|err| store_error(err, "Read the pimdir queue"))?
+            .map_err(|err| refusal(err, "Read the pimdir queue"))?
             .into_iter()
             .filter(|parked| calendars.contains(&parked.collection))
             .map(|parked| {
@@ -260,7 +251,7 @@ impl PimdirBackend {
     /// the summary of the body it pins, else of the item it addresses.
     fn addressed(&self, collection: &str, action: &PimdirAction) -> Addressed {
         let pinned = |hash: &PimdirHash| {
-            let body = self.client.blobs.get(hash).ok().flatten()?;
+            let body = self.session.blobs.get(hash).ok().flatten()?;
             title(derive(&body).summary?)
         };
 
@@ -314,12 +305,12 @@ impl PimdirBackend {
     /// Where the queue row `handle` names stands, `Unknown` for a row of a
     /// calendar another account holds, `Reset` for a handle another store,
     /// or another incarnation of this one, answered (pimdir STORAGE §4.5).
-    pub(crate) fn queue_row(&self, handle: &PimdirActionHandle) -> Result<PimdirActionStatus> {
+    pub fn queue_row(&self, handle: &PimdirActionHandle) -> Result<PimdirActionStatus> {
         let status = self
-            .client
+            .session
             .reader
             .action_status(handle.clone())
-            .map_err(|err| store_error(err, format!("Read queue row {handle}")))?;
+            .map_err(|err| refusal(err, format!("Read queue row {handle}")))?;
 
         let collection = match &status {
             PimdirActionStatus::Pending { collection, .. }
@@ -352,7 +343,7 @@ impl PimdirBackend {
     ///
     /// Dropping a row is the store owner's write, so this takes that role
     /// for the call and fails `store-owned` while a sync holds it.
-    pub(crate) fn cancel_queued(&self, handle: &PimdirActionHandle) -> Result<String> {
+    pub fn cancel_queued(&self, handle: &PimdirActionHandle) -> Result<String> {
         let kind = match self.queue_row(handle)? {
             PimdirActionStatus::Pending { kind, .. }
             | PimdirActionStatus::Parked { kind, .. }
@@ -360,7 +351,7 @@ impl PimdirBackend {
             status => return Err(uncancellable(handle, &status)),
         };
 
-        let root = &self.client.root;
+        let root = &self.session.root;
         let mut owner = PimdirStore::open_current(root).map_err(|err| match err {
             PimdirError::Owned(_) => CodedError::new(
                 ErrorCode::StoreOwned,
@@ -371,12 +362,12 @@ impl PimdirBackend {
                 ),
             )
             .into(),
-            err => store_error(err, format!("Cancel queued action {handle}")),
+            err => refusal(err, format!("Cancel queued action {handle}")),
         })?;
 
         let dropped = owner
             .drop_action(handle.clone())
-            .map_err(|err| store_error(err, format!("Cancel queued action {handle}")))?;
+            .map_err(|err| refusal(err, format!("Cancel queued action {handle}")))?;
 
         if !dropped {
             return Err(row_not_found(handle));
@@ -402,7 +393,7 @@ struct Addressed {
 /// this one under `store-reset`, or not a row of the account's queue under
 /// `row-not-found`. A bare row id states no store, so io-pimdir follows it
 /// unchecked and never answers a reset for it.
-pub(crate) fn uncancellable(row: &PimdirActionHandle, status: &PimdirActionStatus) -> Error {
+pub fn uncancellable(row: &PimdirActionHandle, status: &PimdirActionStatus) -> Error {
     match status {
         PimdirActionStatus::Applied { .. } => anyhow!("Row {row} was applied already"),
         PimdirActionStatus::Reset => {
@@ -417,7 +408,7 @@ pub(crate) fn uncancellable(row: &PimdirActionHandle, status: &PimdirActionStatu
 }
 
 /// The refusal of a queue row the account's queue does not hold.
-pub(crate) fn row_not_found(row: &PimdirActionHandle) -> Error {
+pub fn row_not_found(row: &PimdirActionHandle) -> Error {
     let message = format!(
         "No queued action with row {row} in this account's queue; it may have been synced already"
     );
@@ -443,7 +434,7 @@ fn malformed(action: &PimdirAction) -> Option<String> {
 
 /// The handle of the row `id` of the store `identity`, as `pimdir queue
 /// show` and `cancel` take it.
-pub(crate) fn handle(identity: &PimdirStoreIdentity, id: i64) -> String {
+pub fn handle(identity: &PimdirStoreIdentity, id: i64) -> String {
     PimdirActionHandle {
         id,
         store: Some(identity.clone()),
@@ -466,38 +457,150 @@ fn title(summary: PimdirSummary) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use io_pimdir::client::{PimdirStore, producer::PimdirActionStatus};
+    use std::{ops::Deref, path::Path};
+
+    use anyhow::Result;
+    use io_pim_backends::Backend as Binding;
+    use io_pimdir::{
+        change::PimdirWriteOp,
+        client::{
+            PimdirStore,
+            pim::{CALENDAR_KIND, PimdirPimSession},
+            producer::PimdirActionStatus,
+        },
+        codec::{self, PimdirAction, PimdirActionHandle},
+        collection::{PimdirCheckpoint, PimdirCollectionId, PimdirScope},
+        placement::{PimdirFlags, PimdirLinkId},
+    };
+    use rusqlite::Connection;
+    use tempfile::{TempDir, tempdir};
 
     use crate::{
-        config::PimdirConfig,
-        error::{self, ErrorCode},
-        pimdir::backend::PimdirBackend,
+        backend::Backend,
+        client::Client,
+        config::{AccountConfig, Config, PimdirConfig},
+        error::{code::ErrorCode, report::code},
+        pimdir::client::PimdirClient,
+        session::LoadedAccount,
     };
+
+    /// A temporary directory holding a pimdir store this process owns for as
+    /// long as the directory lives.
+    ///
+    /// A store opened again after its last handle dropped takes its owner lock
+    /// anew, and a child another test spawns holds the dropped lock until it
+    /// executes, so that open finds the store owned. The handle held here keeps
+    /// the lock in this process: every later open shares it.
+    struct StoreDir {
+        _owner: PimdirStore,
+        dir: TempDir,
+    }
+
+    impl Deref for StoreDir {
+        type Target = TempDir;
+
+        fn deref(&self) -> &TempDir {
+            &self.dir
+        }
+    }
+
+    /// A fresh [`StoreDir`], its store created.
+    fn store_dir() -> StoreDir {
+        let dir = tempdir().unwrap();
+        let owner = PimdirStore::open(dir.path()).unwrap();
+
+        StoreDir { _owner: owner, dir }
+    }
+
+    /// Creates the calendar `id` in the store at `root`, under `account` when
+    /// given, and records the `caldav` source as syncing it, as a complete sync
+    /// round does.
+    fn synced(root: &Path, account: Option<&str>, id: &str) {
+        let open = || {
+            let store = PimdirStore::open(root).unwrap();
+            match account {
+                Some(account) => store.for_account(account),
+                None => store,
+            }
+        };
+
+        open().ensure_collection(id, CALENDAR_KIND).unwrap();
+        let mut owner = open().for_source("caldav").unwrap();
+        let round = vec![
+            PimdirWriteOp::OpenRound {
+                collection: PimdirCollectionId(id.into()),
+                scope: PimdirScope::unbounded(),
+                band: false,
+            },
+            PimdirWriteOp::CloseRound {
+                collection: PimdirCollectionId(id.into()),
+                coverage: PimdirScope::unbounded(),
+                checkpoint: Some(PimdirCheckpoint(b"0".to_vec())),
+            },
+        ];
+        owner.write(round).unwrap();
+    }
+
+    /// An account over a pimdir store, its session open.
+    struct Opened {
+        /// The client of its unified commands.
+        client: Client,
+        /// The store as the raw commands read it, opened apart: a failed
+        /// capability drops the session it ran on.
+        session: PimdirPimSession,
+    }
+
+    impl Opened {
+        /// Opens the store at `root`, reading `account`.
+        fn new(root: &Path, account: Option<&str>) -> Result<Self> {
+            let config = AccountConfig {
+                pimdir: Some(PimdirConfig {
+                    root: root.to_path_buf(),
+                    account: account.map(String::from),
+                }),
+                ..Default::default()
+            };
+            let loaded = LoadedAccount::new(Config::default(), String::from("a"), config);
+            let mut client = Client::unified(&loaded, Backend::Auto)?;
+            client.open(Backend::Pimdir)?;
+
+            let Some(Binding::Pimdir(endpoint)) = client.backends.pim.get("pimdir") else {
+                unreachable!("no pimdir backend");
+            };
+            let session = PimdirPimSession::open(&endpoint.config).unwrap();
+
+            Ok(Self { client, session })
+        }
+
+        /// The view the raw commands run on.
+        fn raw(&self) -> PimdirClient<'_> {
+            PimdirClient {
+                session: &self.session,
+                name: &self.client.name,
+                account: &self.client.account,
+            }
+        }
+
+        fn create_item(&mut self, calendar: &str, contents: Vec<u8>) -> Result<String> {
+            self.client.create_item(calendar, &contents, None)
+        }
+    }
 
     const EVENT: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//t//EN\r\n\
         BEGIN:VEVENT\r\nUID:standup@example.org\r\nDTSTAMP:20260101T000000Z\r\n\
         DTSTART:20261120T090000Z\r\nSUMMARY:Standup\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
 
     /// A store holding the calendars `cal` and `other`, one event queued
-    /// for creation in `cal`, and a backend over it.
-    fn store() -> (crate::pimdir::client::StoreDir, PimdirBackend) {
-        let dir = crate::pimdir::client::store_dir();
-        let store = PimdirStore::open(dir.path()).unwrap();
-        store.ensure_collection("cal", "text/calendar").unwrap();
-        store.ensure_collection("other", "text/calendar").unwrap();
-        drop(store);
-        for collection in ["cal", "other"] {
-            crate::pimdir::client::sync_from(dir.path(), None, collection);
+    /// for creation in `cal`, and the account over it.
+    fn store() -> (StoreDir, Opened) {
+        let dir = store_dir();
+        for calendar in ["cal", "other"] {
+            synced(dir.path(), None, calendar);
         }
 
-        let config = PimdirConfig {
-            root: dir.path().to_path_buf(),
-            account: None,
-        };
-        let mut backend = PimdirBackend::new(config).unwrap();
-        backend
-            .create_item("cal", EVENT.as_bytes().to_vec())
-            .unwrap();
+        let mut backend = Opened::new(dir.path(), None).unwrap();
+        let queued = backend.create_item("cal", EVENT.as_bytes().to_vec());
+        queued.unwrap();
 
         (dir, backend)
     }
@@ -510,10 +613,17 @@ mod tests {
     fn a_queued_creation_lists_shows_and_cancels() {
         let (_dir, backend) = store();
 
-        let rows = backend.pending_rows(None).unwrap().0;
+        let rows = backend.raw().pending_rows(None).unwrap().0;
         assert_eq!(rows.len(), 1, "{rows:?}");
-        assert!(backend.pending_rows(Some("other")).unwrap().0.is_empty());
-        assert!(backend.parked_rows(None).unwrap().is_empty());
+        assert!(
+            backend
+                .raw()
+                .pending_rows(Some("other"))
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        assert!(backend.raw().parked_rows(None).unwrap().is_empty());
 
         let row = &rows[0];
         assert_eq!(row.collection, "cal");
@@ -521,25 +631,32 @@ mod tests {
         assert_eq!(row.link_id.as_deref(), Some("standup@example.org"));
         assert_eq!(row.item_id, None);
         assert_eq!(row.summary.as_deref(), Some("Standup"));
-        let row: io_pimdir::codec::PimdirActionHandle = row.handle.parse().unwrap();
-        assert_eq!(row.store, Some(backend.store_identity().unwrap()));
+        let row: codec::PimdirActionHandle = row.handle.parse().unwrap();
+        assert_eq!(row.store, Some(backend.raw().store_identity().unwrap()));
 
-        let status = backend.queue_row(&row).unwrap();
+        let status = backend.raw().queue_row(&row).unwrap();
         assert!(
             matches!(status, PimdirActionStatus::Pending { ref kind, .. } if kind == "add"),
             "{status:?}"
         );
 
-        assert_eq!(backend.cancel_queued(&row).unwrap(), "add");
-        assert!(backend.pending_rows(Some("cal")).unwrap().0.is_empty());
+        assert_eq!(backend.raw().cancel_queued(&row).unwrap(), "add");
+        assert!(
+            backend
+                .raw()
+                .pending_rows(Some("cal"))
+                .unwrap()
+                .0
+                .is_empty()
+        );
         assert_eq!(
-            backend.queue_row(&row).unwrap(),
+            backend.raw().queue_row(&row).unwrap(),
             PimdirActionStatus::Unknown
         );
 
-        let err = backend.cancel_queued(&row).unwrap_err();
+        let err = backend.raw().cancel_queued(&row).unwrap_err();
         assert!(err.to_string().contains("No queued action"), "{err}");
-        assert_eq!(error::code(&err), Some(ErrorCode::RowNotFound), "{err}");
+        assert_eq!(code(&err), Some(ErrorCode::RowNotFound), "{err}");
     }
 
     /// A row named by the handle its enqueue answered is followed and
@@ -548,15 +665,10 @@ mod tests {
     /// copy, where the id may name another row (pimdir STORAGE §4.5).
     #[test]
     fn a_handle_of_another_store_is_refused_as_a_reset() {
-        use io_pimdir::{
-            codec::{PimdirAction, PimdirActionHandle},
-            placement::{PimdirFlags, PimdirLinkId},
-        };
-
         let (_dir, backend) = store();
         let body = EVENT.replace("standup@", "retro@");
         let handle = backend
-            .client
+            .raw()
             .producer()
             .unwrap()
             .enqueue_user_body("cal", body.as_bytes(), |hash| PimdirAction::Add {
@@ -580,17 +692,17 @@ mod tests {
                 store: Some(store),
             };
             assert_eq!(
-                backend.queue_row(&other).unwrap(),
+                backend.raw().queue_row(&other).unwrap(),
                 PimdirActionStatus::Reset
             );
-            let err = backend.cancel_queued(&other).unwrap_err();
-            assert_eq!(error::code(&err), Some(ErrorCode::StoreReset), "{err}");
+            let err = backend.raw().cancel_queued(&other).unwrap_err();
+            assert_eq!(code(&err), Some(ErrorCode::StoreReset), "{err}");
         }
-        assert_eq!(backend.pending_rows(Some("cal")).unwrap().0.len(), 2);
+        assert_eq!(backend.raw().pending_rows(Some("cal")).unwrap().0.len(), 2);
 
         let parsed: PimdirActionHandle = handle.to_string().parse().unwrap();
-        assert_eq!(backend.cancel_queued(&parsed).unwrap(), "add");
-        assert_eq!(backend.pending_rows(Some("cal")).unwrap().0.len(), 1);
+        assert_eq!(backend.raw().cancel_queued(&parsed).unwrap(), "add");
+        assert_eq!(backend.raw().pending_rows(Some("cal")).unwrap().0.len(), 1);
     }
 
     /// A bare row id is named under the store's identity, the handle
@@ -599,22 +711,20 @@ mod tests {
     /// was named.
     #[test]
     fn a_row_is_named_under_the_store_identity() {
-        use io_pimdir::codec::PimdirActionHandle;
-
         let (_dir, backend) = store();
-        let listed = backend.pending_rows(None).unwrap().0.remove(0).handle;
+        let listed = backend.raw().pending_rows(None).unwrap().0.remove(0).handle;
         let given: PimdirActionHandle = listed.parse().unwrap();
 
         let bare = PimdirActionHandle {
             id: given.id,
             store: None,
         };
-        assert_eq!(backend.named(&bare).unwrap().to_string(), listed);
-        assert_eq!(backend.named(&given).unwrap(), given);
+        assert_eq!(backend.raw().named(&bare).unwrap().to_string(), listed);
+        assert_eq!(backend.raw().named(&given).unwrap(), given);
 
         let mut restored = given.clone();
         restored.store.as_mut().unwrap().incarnation += 1;
-        assert_eq!(backend.named(&restored).unwrap(), restored);
+        assert_eq!(backend.raw().named(&restored).unwrap(), restored);
     }
 
     /// The queue of a calendar the store does not hold is refused
@@ -623,8 +733,8 @@ mod tests {
     fn an_unknown_calendar_has_no_queue() {
         let (_dir, backend) = store();
 
-        let err = backend.pending_rows(Some("nope")).unwrap_err();
-        assert_eq!(error::code(&err), Some(ErrorCode::CalendarNotFound));
+        let err = backend.raw().pending_rows(Some("nope")).unwrap_err();
+        assert_eq!(code(&err), Some(ErrorCode::CalendarNotFound));
     }
 
     /// A pending row that does not decode lists with its error beside the
@@ -637,18 +747,14 @@ mod tests {
         backend.create_item("cal", other.into_bytes()).unwrap();
         drop(backend);
 
-        let db = rusqlite::Connection::open(dir.path().join("pimdir.db")).unwrap();
+        let db = Connection::open(dir.path().join("pimdir.db")).unwrap();
         let sql = "UPDATE queue SET payload = replace(payload, '\"v\":1', '\"w\":1') \
                    WHERE id = (SELECT min(id) FROM queue)";
         assert_eq!(db.execute(sql, []).unwrap(), 1);
         drop(db);
 
-        let config = PimdirConfig {
-            root: dir.path().to_path_buf(),
-            account: None,
-        };
-        let backend = PimdirBackend::new(config).unwrap();
-        let (rows, errors) = backend.pending_rows(None).unwrap();
+        let backend = Opened::new(dir.path(), None).unwrap();
+        let (rows, errors) = backend.raw().pending_rows(None).unwrap();
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert!(rows[0].error.is_some(), "{rows:?}");
         assert_eq!(rows[1].error, None, "{rows:?}");

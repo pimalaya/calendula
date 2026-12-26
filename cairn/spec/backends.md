@@ -6,17 +6,17 @@ status: current
 
 # Backends
 
-Each backend is a `<Proto>Backend` adapter in `src/<proto>/backend.rs`, implementing the unified operations over one io-* crate's high-level client and converting its results into calendula's own shared types (`Calendar`, `CalendarDiff`, `CalendarItem`, `CalendarTimeRange`).
+A unified command runs on io-pim's contract: [config/pim.rs](../../src/config/pim.rs) translates each block of the account by hand into the binding its library gives (io-pim-backends' `Backend`), an endpoint holding the binding's configuration, the source of its secret and its session, and [run.rs](../../src/shared/run.rs) runs one capability per operation on it, converting io-pim's types into calendula's own shared types (`Calendar`, `CalendarDiff`, `CalendarItem`, `CalendarTimeRange`) and its errors into calendula's codes ([error/pim.rs](../../src/error/pim.rs)). A raw command runs on the same endpoint, opened for it: the client.rs of its protocol's directory lends it the App and the binding's session, and it calls the library's own commands. Calendula holds no adapter of its own for a protocol; what a backend does for a unified command, and the projection of its events, is its binding's, in its library. "The adapter", "the backend" and the operations named `list_items`, `create_item` and the like below are that binding's.
 
 calendula owns those types; no aggregator library sits between it and the io-* crates.
 
 ### Requirement: Unified operation set
-The shared adapters SHALL cover, per backend: `list_calendars`, `create_calendar`, `update_calendar`, `delete_calendar`, `list_items`, `get_item`, `create_item`, `update_item` and `delete_item`.
+The unified commands SHALL run on io-pim's calendar capabilities, on every backend: `CalendarList`, `CalendarCreate`, `CalendarUpdate`, `CalendarDelete`, `EventList`, `EventRead`, `EventAdd`, `EventUpdate` and `EventDelete`, and on pimdir `EventSearch`. A binding MAY answer a window with more items than it holds, and a `UID` with the whole collection: calendula SHALL expand, compare and filter what it answered, an item carrying only its summary apart, which pimdir filtered.
 
-A backend that cannot model an operation SHALL declare its capability `none` in its table, the detail naming what to do instead, rather than emulate it, and its adapter MAY refuse it again.
+A backend that cannot model an operation SHALL declare its capability `none` in its table, the detail naming what to do instead, rather than emulate it, and its binding MAY refuse it again.
 
 ### Requirement: Unified outputs carry no backend details
-The output of a unified command SHALL NOT carry a field that only one backend fills. A backend detail worth showing SHALL be logged by that backend's adapter or shown by its own namespace.
+The output of a unified command SHALL NOT carry a field that only one backend fills. What a backend did beside a success SHALL come as io-pim's notes ([error/note.rs](../../src/error/note.rs)), worded as the warnings of 1.0 and logged under the target `calendula::error::note` whatever the backend.0 (a colour the server ignored, a line Graph cannot hold, a member JMAP refused) or logged at debug. A backend detail worth showing otherwise SHALL be shown by its own namespace.
 
 ### Requirement: A create reports the identifier it was given
 `create_calendar` and `create_item` SHALL return the identifier the backend actually assigned, and the command SHALL report that one.
@@ -29,7 +29,7 @@ A backend whose writes are queued for a sync to push, rather than made on the se
 pimdir is the only backend that queues its writes.
 
 ### Requirement: A server's refusal carries its code
-A failure a server refused SHALL carry a code of the vocabulary Himalaya shares, read from the typed error of the protocol that answered it, the failure object, an `errors` entry and an `account check` row alike:
+A failure a server refused SHALL carry a code of the vocabulary Himalaya shares, read from the typed error of the protocol that answered it, the failure object, an `errors` entry and an `account check` row alike. A unified command's failure SHALL come coded by the binding (`PimErrorCode`, mapped by [error/pim.rs](../../src/error/pim.rs)); a raw command's keeps the typed error of its library, the binding asked for its code (`CaldavPimConfig::error_code`, `GcalPimConfig::error`):
 
 | Code | When |
 |---|---|
@@ -117,7 +117,7 @@ A paged listing SHALL enumerate the calendar's references (a `calendar-query` as
 
 A calendar's colour SHALL be written as Apple's `calendar-color` (`http://apple.com/ns/ical/`), by a create and an update alike, and read from it, the inf-it one when it is absent.
 
-`update_calendar` SHALL write only the properties the patch names, setting a given one and removing (`DAV:remove`) a cleared one, through io-webdav's calendar update (`CaldavCalendarPatch`), which sends a request again on a fresh connection when the server closed the one it was sent on: a property the server refuses, or answers nothing of (RFC 4918 §9.2.1), fails the update. A colour SHALL go first, in a PROPPATCH of its own, so a server keeping the rest of a PROPPATCH while it ignores a colour leaves the calendar as it was: the update fails ``Write the colour of calendar `<id>`, nothing else written``. A calendar no listed id addresses SHALL fail `calendar-not-found` before anything is written. `create_calendar` given a colour SHALL read the calendars back and log a warning naming the colour when the server kept none.
+`update_calendar` SHALL write only the properties the patch names, setting a given one and removing (`DAV:remove`) a cleared one, through io-webdav's calendar update (`CaldavCalendarPatch`): a property the server refuses, or answers nothing of (RFC 4918 §9.2.1), fails the update. A colour SHALL go first, in a PROPPATCH of its own, so a server keeping the rest of a PROPPATCH while it ignores a colour leaves the calendar as it was: the update fails ``Write the colour of calendar `<id>`, nothing else written``. A calendar no listed id addresses SHALL fail `calendar-not-found` before anything is written. `create_calendar` given a colour SHALL read the calendars back and log a warning naming the colour when the server kept none.
 
 #### Scenario: A colour the server ignores
 - GIVEN a CalDAV server ignoring `calendar-color` in a PROPPATCH
@@ -138,12 +138,22 @@ A calendar's colour SHALL be written as Apple's `calendar-color` (`http://apple.
 - THEN the `caldav` row reads `"ok": false`, `"code": null` and the error the same account gives on `caldav.server`, and the command exits 3
 
 ### Requirement: A CalDAV request survives a closed connection
-Every CalDAV request calendula sends, a unified command's, a `caldav` command's (`report raw` included) and `account check`'s PROPFIND on a pinned home alike, SHALL go through io-webdav's client, by one of its methods or, for a request it has no method for, `WebdavClientStd::run`, never by hand over its stream: a request meeting a connection the server closed before answering it (`Connection: close`, an idle keep-alive timing out) is sent again, once, on a fresh connection to the same server. A refusal such a request meets SHALL carry the code any CalDAV refusal carries ("A server's refusal carries its code").
+Every CalDAV request calendula sends, a unified command's, a `caldav` command's (`report raw` included) and `account check`'s PROPFIND on a pinned home alike, SHALL go through io-webdav on the client's App: a unified command through its binding (`CaldavPimConfig`), a raw one through one of `WebdavRun`'s commands or, for a request it has no command for, `WebdavSession::run` inside `app.run`, never by hand over a socket. A connection the server closed while idle (`Connection: close`, a keep-alive timing out) SHALL be replaced by a fresh one before the next request is written. A request lost with a reused connection before any byte of its response came SHALL be sent again, once, on a fresh connection when its method is safe (`GET`, `PROPFIND`, `REPORT`); a request lost on the fresh connection it opened SHALL fail with its network error, whatever its method; a write (`PUT`, `DELETE`, `PROPPATCH`, `MKCALENDAR`) lost that way SHALL fail with the network error that lost it, written once, since its first attempt may have landed. A refusal such a request meets SHALL carry the code any CalDAV refusal carries ("A server's refusal carries its code").
 
-#### Scenario: A pinned home closing the check's connection
-- GIVEN the account `test` whose `caldav.home` pins a home-set on a server closing the check's first connection unanswered, then answering its PROPFIND
+#### Scenario: A listing lost with a kept connection
+- GIVEN a CalDAV server answering a first PROPFIND on a connection it keeps, then closing that connection unanswered as the next PROPFIND arrives on it
+- WHEN `calendula calendar list` runs
+- THEN that PROPFIND is sent again on a fresh connection, and the listing succeeds
+
+#### Scenario: A pinned home closing the check's only connection
+- GIVEN the account `test` whose `caldav.home` pins a home-set on a server closing the check's first and only connection unanswered
 - WHEN `calendula --json account check` runs
-- THEN the PROPFIND is sent again on a fresh connection, the `caldav` row reads `"ok": true` and the command exits 0
+- THEN the PROPFIND is written once, since no earlier request kept that connection, the `caldav` row reads `"ok": false`, `"code": null`, and the command exits 3
+
+#### Scenario: A write lost with its connection
+- GIVEN a CalDAV server closing a kept-alive connection as a PROPPATCH or a PUT arrives on it
+- WHEN `calendula calendar update cal -d Text` or `calendula event update` runs
+- THEN the request is written once and the command exits 1 with the network error, uncoded
 
 #### Scenario: A raw REPORT refused
 - GIVEN a CalDAV server answering a REPORT 403 with no precondition
@@ -171,7 +181,7 @@ An item a CalDAV listing (`event list`, `event search`, `event agenda`) reads SH
 ### Requirement: JMAP backend
 jmap SHALL adapt io-jmap's JMAP for Calendars surface (draft-ietf-jmap-calendars) over a session advertising `urn:ietf:params:jmap:calendars` and naming a primary account for it, failing at open, `account check` included, naming the capability when it does not. The calendar account SHALL be the session's primary account for that capability. A calendar is a JMAP Calendar, its name, description and colour mapped both ways, an empty one reading as none, its id standing for a missing name, the calendar the server marks `isDefault` the `default` of `calendar list`. An item is one CalendarEvent, keyed by its `id` verbatim, a recurring event carrying its overrides in itself (`recurrenceOverrides`), so a series is one item with nothing folded; an event a server split out of a series (`baseEventId` set) is an item of its own.
 
-`calendar list` SHALL read `Calendar/get`, and the calendar writes SHALL go through io-jmap's `Calendar/set` (`JmapClientStd::calendar_set`), addressed to the calendar account, one object per call. `create_calendar` SHALL report the server-minted id, and be refused `permission-denied` before any request when the account's calendars capability states `mayCreateCalendar: false`; the server mints the id, so jmap SHALL declare `calendar.create.id` `none`. `update_calendar` SHALL send a PatchObject of the fields given, a cleared description or colour as `null`, and nothing when none is given. `delete_calendar` SHALL destroy the calendar with `onDestroyRemoveEvents: true`, removing its events with it, as on CalDAV. A refused `Calendar/set` SHALL be worded `JMAP Calendar <create|update|destroy> rejected: <type>`, its properties and description after it, `forbidden` coded `permission-denied`, `notFound` `calendar-not-found`, `overQuota` `quota-exceeded`, `rateLimit` `rate-limited`; a method error fails the call with it.
+`calendar list` SHALL read `Calendar/get`, and the calendar writes SHALL go through io-jmap's binding (`JmapPimConfig`), as `Calendar/set` calls addressed to the calendar account, one object per call. `create_calendar` SHALL report the server-minted id, and be refused `permission-denied` before any request when the account's calendars capability states `mayCreateCalendar: false`; the server mints the id, so jmap SHALL declare `calendar.create.id` `none`. `update_calendar` SHALL send a PatchObject of the fields given, a cleared description or colour as `null`, and nothing when none is given. `delete_calendar` SHALL destroy the calendar with `onDestroyRemoveEvents: true`, removing its events with it, as on CalDAV. A refused `Calendar/set` SHALL be worded `JMAP Calendar <create|update|destroy> rejected: <type>`, its properties and description after it, `forbidden` coded `permission-denied`, `notFound` `calendar-not-found`, `overQuota` `quota-exceeded`, `rateLimit` `rate-limited`; a method error fails the call with it.
 
 `get_item`, `update_item` and `delete_item` SHALL read the event first (`CalendarEvent/get`, a delete without `--if-match` asking for `calendarIds` alone) and SHALL fail `event-not-found`, ``Item `<id>` not found in calendar `<calendar>` ``, sending no write, when the server does not answer it or its `calendarIds` do not hold the calendar named. `create_item` SHALL send the converted event with `calendarIds` naming the calendar alone and report the id the server minted. A refused `CalendarEvent/set` SHALL be worded `JMAP CalendarEvent <create|update|destroy> rejected: <type>`, coded as a refused calendar write is, `notFound` as `event-not-found` and `invalidProperties` as `event-invalid`. calendula SHALL NOT ask for scheduling messages (`sendSchedulingMessages`), so jmap SHALL declare `event.update.send-updates` `none`.
 
@@ -477,6 +487,45 @@ RFC 4791 4.1 requires the `UID` to be unique in the collection and servers do no
 This is a second resource, not a second component: every component sharing a `UID` still lives in one resource, so each of the two items holds its own whole recurrence set.
 
 ### Requirement: The connection is opened by the call that needs it
-`CalendarClient` SHALL select its backend from the account configuration without connecting, and open on the first call that needs the network. A command running a composer SHALL hold no connection open while the editor is up: a server closes an idle connection, and a write landing after a long edit would read the end of a socket nobody is on the other end of any more.
+`Client` SHALL pick its backend from the account configuration without connecting, and a backend SHALL open on the first command that reaches it: its secret resolved, its network profile registered, then the error of its block raised if it has one, so a wrong block fails the commands reaching it and no other. A command running a composer SHALL hold no connection open while the editor is up: a server closes an idle connection, and a write landing after a long edit would read the end of a socket nobody is on the other end of any more.
 
 An `update -i`, which has to read the item before the editor, SHALL drop that connection before spawning the composer, the write afterwards opening a fresh one.
+
+### Requirement: A session keeps its connections and drops them on a failure
+A run SHALL hold two clients (src/session.rs): one for the unified commands, on the one backend picked, one for the raw ones, on every backend, each backend connecting once per client while the commands succeed. A failed unified command SHALL drop the unified client, a partial outcome keeping it; a failed raw command, a refusal the server answered included, SHALL leave it. Both SHALL forget the account, its secrets and the raw client, so that a configuration corrected after a failure is read again. A file changed while every command succeeds SHALL NOT be read again, a moved `default` included.
+
+A raw command SHALL run on the connection and the secret the session holds: a token rotated or a connection lost during a write since fails that one command, the next one starting afresh.
+
+#### Scenario: A password corrected during a session
+- GIVEN a REPL whose account holds a wrong password, its first command failed on a 401
+- WHEN the file is corrected and a command, unified or raw, runs again
+- THEN it runs with the corrected password, the REPL not restarted
+
+### Requirement: Network deadlines
+Every network backend SHALL bound the connect to each address its server resolves to, the TLS handshake, each read and each write at one minute, each socket operation its own budget, so a transfer that progresses never runs out. The name resolution is not bounded. A deadline passing SHALL fail the command uncoded, and fail the backend's row of `account check`.
+
+#### Scenario: A server that accepts and never answers
+- GIVEN a CalDAV `home` on a server accepting the connection and sending nothing
+- WHEN `calendula --json account check` runs
+- THEN the `caldav` row reads `"ok": false`, `"code": null` about one minute later, and the command exits 3
+
+### Requirement: No redirect is followed behind a coroutine
+io-http's layer SHALL hand a 3xx back to the coroutine that asked, and a redirect a coroutine may follow SHALL be decided as that coroutine proposes (a session's default `redirect_decide`): a CalDAV discovery stops at a redirect, failing with its target; a JMAP session discovery follows one on the origin it asked, with the credential, and stops at another origin. The `.well-known/caldav` probe keeps its own rule ("CalDAV locates its home-set two ways" in config): its redirect target is taken as the context root over `https` alone.
+
+#### Scenario: A discovery redirected to another host
+- GIVEN a CalDAV server answering the principal PROPFIND 301 to another host
+- WHEN `calendula calendar list` runs
+- THEN it exits 1 naming the redirect, and no request carrying the credential reaches the other host
+
+### Requirement: A credential stays on its server's origins
+A credential SHALL go only to the origin the configuration names (the CalDAV `server` or `home`, or the `https` target its well-known probe named; the JMAP `server`; Google's and Graph's API origins) and, for JMAP, to the origins the session document of that server names (`apiUrl`, `downloadUrl`, `uploadUrl`), io-http's layer keeping one connection per origin. A link a server answers that names another origin SHALL be refused before anything is sent: a Graph `@odata.nextLink` or delta link through io-msgraph's page coroutines, a `request` URL through `request-origin`.
+
+#### Scenario: A Graph page link off origin
+- GIVEN Graph answering a listing with an `@odata.nextLink` on another host
+- WHEN `calendula event list` follows the pages
+- THEN the listing fails, and nothing is written to that host
+
+#### Scenario: A JMAP session naming its API elsewhere
+- GIVEN a JMAP session fetched from `jmap.server` whose `apiUrl` names another host over `https`
+- WHEN `calendula calendar list` runs
+- THEN `Calendar/get` goes to that host, on a connection of its own

@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_msgraph::v1::rest::users::calendars::list::MsgraphCalendarsListParams;
+use io_msgraph::v1::{client::MsgraphRun, rest::users::calendars::list::MsgraphCalendarListParams};
 use pimalaya_cli::{clap::args::PageTokenArg, printer::Printer};
 
 use crate::msgraph::{calendars::render::MsgraphCalendarsOutput, client::MsgraphClient};
@@ -34,19 +34,16 @@ impl MsgraphCalendarListCommand {
         let page = match &self.page_token.token {
             Some(link) => client.page_get(link, None)?,
             None => {
-                let params = MsgraphCalendarsListParams {
+                let params = MsgraphCalendarListParams {
                     top: self.top,
                     ..Default::default()
                 };
 
-                client.calendars_list(&params)?
+                client.app.msgraph_calendar_list(client.session, &params)?
             }
         }
         .response;
 
-        printer.out(MsgraphCalendarsOutput {
-            calendars: page.value,
-            next_page: page.next_link,
-        })
+        printer.out(MsgraphCalendarsOutput::from(page))
     }
 }

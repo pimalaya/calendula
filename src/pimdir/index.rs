@@ -1,26 +1,22 @@
 //! # Pimdir index
 //!
-//! The read-only query client of the store's search index (pimdir
-//! SEARCH), behind `pimdir search` and `pimdir count`.
+//! The answers of the store's search index (pimdir SEARCH), behind `pimdir
+//! search` and `pimdir count`.
 
 use std::fmt;
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use ariadne::{Config, Label, Report, ReportKind, Source};
 use io_pimdir::{
     client::{
-        reader::PimdirItem,
-        search::{
-            PimdirIndex, PimdirSearchClock, PimdirSearchHit, PimdirSearchMatched,
-            PimdirSearchOptions,
-        },
+        pim::PimdirItemDomain::Calendar,
+        search::{PimdirSearchClock, PimdirSearchMatched, PimdirSearchOptions},
     },
     search::{
         coverage::{PimdirSearchCoverage, PimdirSearchTemporal, PimdirSearchUnread},
         plan::PimdirSearchCursor,
-        query::{PimdirQuery, PimdirQueryError, PimdirQueryErrorCode, PimdirQueryKind},
+        query::{PimdirQuery, PimdirQueryError, PimdirQueryErrorCode},
     },
-    summary::{PimdirSummary, calendar::PimdirTime},
 };
 use jiff::tz::TimeZone;
 use log::warn;
@@ -29,91 +25,36 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::{
-    error::{ErrorCode, ItemError, unreadable},
-    pimdir::client::{PimdirClient, store_error},
-    shared::{
-        event::{Event, EventPerson},
-        item::CalendarItem,
-    },
+    error::{code::ErrorCode, item::ItemError, pim::item_errors},
+    pimdir::{client::PimdirClient, error::failure},
+    shared::event::{Event, page::event_of},
 };
 
-impl PimdirClient {
-    /// One page of the events `query` matches in the account.
+impl PimdirClient<'_> {
+    /// One page of the events `query` matches in the account, past the
+    /// first `skip` ones.
     pub fn search_items(
         &self,
         query: PimdirQuery,
         calendar: Option<&str>,
         options: &PimdirSearchOptions,
+        skip: usize,
     ) -> Result<PimdirCalendarPage> {
-        let index = self.index()?;
-        let answer = index
-            .search(&self.scope(query, calendar), options)
-            .map_err(|err| store_error(err, "Search the pimdir index"))?;
+        let found = self.session.search_events(query, calendar, options, skip);
+        let found = found.map_err(failure)?;
 
-        let mut hits = Vec::new();
-        let mut errors = Vec::new();
-
-        for hit in answer.hits {
-            let id = hit.seq.to_string();
-
-            match self.calendar_hit(&index, hit, calendar) {
-                Ok(hit) => hits.push(hit),
-                Err(err) => errors.push(unreadable(Some(&id), err)),
-            }
-        }
-
-        Ok(PimdirCalendarPage {
-            hits,
-            next: answer.next,
-            errors,
-            coverage: PimdirCalendarCoverage::from(&answer.coverage),
-            zones: PimdirCalendarZones::of(&index, &options.clock, &answer.coverage)?,
-        })
-    }
-
-    /// A hit as calendula lists it: the event the store holds under it,
-    /// in the calendar `calendar` names when it holds one, else the first
-    /// placement's; an error when the store cannot read it.
-    fn calendar_hit(
-        &self,
-        index: &PimdirIndex,
-        hit: PimdirSearchHit,
-        calendar: Option<&str>,
-    ) -> Result<PimdirCalendarHit> {
-        let placement = hit
-            .placements
-            .iter()
-            .find(|placement| Some(placement.collection.as_str()) == calendar)
-            .or(hit.placements.first());
-        let Some(calendar_id) = placement.map(|placement| placement.collection.clone()) else {
-            bail!("Item `{}` has no calendar in the search index", hit.seq);
-        };
-
-        let read = || format!("Read item `{}`", hit.seq);
-        let stored = index
-            .reader()
-            .get_item(&calendar_id, hit.seq)
-            .map_err(|err| store_error(err, "Read the pimdir store"))
-            .with_context(read)?;
-        let object = stored.as_ref().and_then(|stored| stored.object.as_ref());
-        let contents = match object {
-            Some(hash) => self.blobs.get(hash).with_context(read)?.unwrap_or_default(),
-            None => Vec::new(),
-        };
-        let item = CalendarItem {
-            id: hit.seq.to_string(),
-            calendar_id: calendar_id.clone(),
-            etag: object.map(|hash| hash.0.clone()),
-            contents,
-            stand_in: None,
-            windowed: None,
-        };
-
-        // NOTE: an item dropped since the refresh has no row, only a title.
-        Ok(PimdirCalendarHit {
-            event: event_hit(&item, stored.as_ref(), hit.title),
+        let hits = found.hits.into_iter().map(|hit| PimdirCalendarHit {
+            event: event_of(hit.item),
             matched: hit.matched.map(PimdirCalendarMatched::from),
             snippet: hit.snippet,
+        });
+
+        Ok(PimdirCalendarPage {
+            hits: hits.collect(),
+            next: found.next,
+            errors: item_errors(found.errors),
+            coverage: PimdirCalendarCoverage::from(&found.coverage),
+            zones: self.zones(&options.clock, &found.coverage)?,
         })
     }
 
@@ -125,35 +66,31 @@ impl PimdirClient {
         calendar: Option<&str>,
         clock: &PimdirSearchClock,
     ) -> Result<PimdirCalendarCount> {
-        let index = self.index()?;
-        let answer = index
-            .count(&self.scope(query, calendar), clock)
-            .map_err(|err| store_error(err, "Count in the pimdir index"))?;
+        let answer = self.session.count_matches(Calendar, query, calendar, clock);
+        let answer = answer.map_err(failure)?;
 
         Ok(PimdirCalendarCount {
             count: answer.count,
             coverage: PimdirCalendarCoverage::from(&answer.coverage),
-            zones: PimdirCalendarZones::of(&index, clock, &answer.coverage)?,
+            zones: self.zones(clock, &answer.coverage)?,
         })
     }
 
-    /// Opens the store's search index read-only.
-    fn index(&self) -> Result<PimdirIndex> {
-        PimdirIndex::open_query(&self.root).map_err(|err| {
-            store_error(
-                err,
-                format_args!("Open the pimdir search index of `{}`", self.root.display()),
-            )
-        })
-    }
+    /// The zones of the index and of `clock`, `None` unless `coverage` says
+    /// they differ where a date term can reach a calendar item.
+    fn zones(
+        &self,
+        clock: &PimdirSearchClock,
+        coverage: &PimdirSearchCoverage,
+    ) -> Result<Option<PimdirCalendarZones>> {
+        if !coverage.zone_differs {
+            return Ok(None);
+        }
 
-    /// `query` scoped to the account's events, of `calendar` when named.
-    fn scope(&self, query: PimdirQuery, calendar: Option<&str>) -> PimdirQuery {
-        query.scoped(
-            Some(PimdirQueryKind::Event),
-            self.account.as_deref(),
-            calendar,
-        )
+        let index = self.session.floating_zone().map_err(failure)?;
+        let search = clock.zone.clone().unwrap_or_else(|| String::from("UTC"));
+
+        Ok(Some(PimdirCalendarZones { index, search }))
     }
 }
 
@@ -259,27 +196,6 @@ pub struct PimdirCalendarZones {
     pub index: String,
     /// The zone the search reads days in.
     pub search: String,
-}
-
-impl PimdirCalendarZones {
-    /// The zones of `index` and `clock`, `None` unless `coverage` says
-    /// they differ where a date term can reach a calendar item.
-    fn of(
-        index: &PimdirIndex,
-        clock: &PimdirSearchClock,
-        coverage: &PimdirSearchCoverage,
-    ) -> Result<Option<Self>> {
-        if !coverage.zone_differs {
-            return Ok(None);
-        }
-
-        let index = index
-            .floating_zone()
-            .map_err(|err| store_error(err, "Read the zone of the pimdir index"))?;
-        let search = clock.zone.clone().unwrap_or_else(|| String::from("UTC"));
-
-        Ok(Some(Self { index, search }))
-    }
 }
 
 /// The line under a count.
@@ -501,90 +417,22 @@ impl PimdirCalendarCoverage {
     }
 }
 
-/// The event a hit renders as: from its body, its summary or its title.
-pub(crate) fn event_hit(item: &CalendarItem, stored: Option<&PimdirItem>, title: String) -> Event {
-    let events = Event::project(item);
-    let master = events
-        .iter()
-        .find(|event| event.recurrence_id.is_none())
-        .or(events.first());
-    if let Some(event) = master {
-        return event.clone();
-    }
-
-    let Some(PimdirSummary::Event(summary)) = stored.and_then(|stored| stored.summary.as_ref())
-    else {
-        return Event {
-            id: item.id.clone(),
-            summary: (!title.is_empty()).then_some(title),
-            ..Default::default()
-        };
-    };
-
-    // NOTE: projected as a body, so the times resolve as a listing's do.
-    let mut contents = String::from(
-        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Pimalaya//calendula//EN\r\n\
-         BEGIN:VEVENT\r\n",
-    );
-    if let Some(start) = &summary.dtstart {
-        contents.push_str(&time_line("DTSTART", start, &start.value));
-        if let Some(end) = &summary.dtend {
-            contents.push_str(&time_line("DTEND", start, end));
-        }
-    }
-    contents.push_str("END:VEVENT\r\nEND:VCALENDAR\r\n");
-
-    let times = CalendarItem {
-        contents: contents.into_bytes(),
-        ..item.clone()
-    };
-    let event = Event::project(&times)
-        .into_iter()
-        .next()
-        .unwrap_or_default();
-
-    Event {
-        id: item.id.clone(),
-        etag: None,
-        uid: summary.uid.clone(),
-        summary: Some(summary.summary.clone()).filter(|summary| !summary.is_empty()),
-        location: summary.location.clone(),
-        recurring: summary.recurring.unwrap_or_default(),
-        organizer: summary.organizer.as_ref().map(|organizer| EventPerson {
-            email: organizer.address.clone(),
-            name: organizer.name.clone(),
-        }),
-        ..event
-    }
-}
-
-/// A time property `name` holding `value`, in the form of `start`.
-fn time_line(name: &str, start: &PimdirTime, value: &str) -> String {
-    if start.date {
-        return format!("{name};VALUE=DATE:{value}\r\n");
-    }
-
-    match &start.tzid {
-        Some(tzid) if !value.ends_with(['Z', 'z']) => {
-            format!("{name};TZID=\"{}\":{value}\r\n", tzid.replace('"', ""))
-        }
-        _ => format!("{name}:{value}\r\n"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{fs, ops::Deref, path::Path, slice};
 
+    use anyhow::Result;
+    use io_pim_backends::Backend as Binding;
     use io_pimdir::{
         change::PimdirWriteOp,
         client::{
-            PimdirStore,
+            PimdirSourceStore, PimdirStore,
+            pim::{CALENDAR_KIND, PimdirPimSession},
             search::{
                 PimdirIndex, PimdirIndexRefreshOptions, PimdirSearchClock, PimdirSearchOptions,
             },
         },
-        collection::PimdirCollectionId,
+        collection::{PimdirCheckpoint, PimdirCollectionId, PimdirScope},
         placement::{
             PimdirBase, PimdirFlags, PimdirHandle, PimdirLevel, PimdirLinkId, PimdirPlacement,
             PimdirStatus,
@@ -599,19 +447,144 @@ mod tests {
         },
     };
     use pimalaya_cli::error::code_of;
+    use rusqlite::Connection;
+    use serde_json::json;
+    use tempfile::{TempDir, tempdir};
 
     use crate::{
-        config::PimdirConfig,
-        error::ErrorCode,
+        backend::Backend,
+        client::Client,
+        config::{AccountConfig, Config, PimdirConfig},
+        error::code::ErrorCode,
         pimdir::{
-            backend::PimdirBackend,
             client::PimdirClient,
             index::{
                 PimdirCalendarCoverage, PimdirCalendarMatched, PimdirCalendarPage,
                 PimdirCalendarZones, parse_query,
             },
         },
+        session::LoadedAccount,
+        shared::{
+            event::Event,
+            item::{CalendarItemPage, CalendarItemQuery, CalendarTimeRange},
+        },
     };
+
+    /// A temporary directory holding a pimdir store this process owns for as
+    /// long as the directory lives.
+    ///
+    /// A store opened again after its last handle dropped takes its owner lock
+    /// anew, and a child another test spawns holds the dropped lock until it
+    /// executes, so that open finds the store owned. The handle held here keeps
+    /// the lock in this process: every later open shares it.
+    struct StoreDir {
+        _owner: PimdirStore,
+        dir: TempDir,
+    }
+
+    impl Deref for StoreDir {
+        type Target = TempDir;
+
+        fn deref(&self) -> &TempDir {
+            &self.dir
+        }
+    }
+
+    /// A fresh [`StoreDir`], its store created.
+    fn store_dir() -> StoreDir {
+        let dir = tempdir().unwrap();
+        let owner = PimdirStore::open(dir.path()).unwrap();
+
+        StoreDir { _owner: owner, dir }
+    }
+
+    /// The store at `root` as the sync engine of the `caldav` source owns it.
+    fn owner(root: &Path) -> PimdirSourceStore {
+        let store = PimdirStore::open(root).unwrap();
+        store.for_source("caldav").unwrap()
+    }
+
+    /// Creates the calendar `id` in the store at `root`, under `account` when
+    /// given, and records the `caldav` source as syncing it, as a complete sync
+    /// round does.
+    fn synced(root: &Path, account: Option<&str>, id: &str) {
+        let open = || {
+            let store = PimdirStore::open(root).unwrap();
+            match account {
+                Some(account) => store.for_account(account),
+                None => store,
+            }
+        };
+
+        open().ensure_collection(id, CALENDAR_KIND).unwrap();
+        let mut owner = open().for_source("caldav").unwrap();
+        let round = vec![
+            PimdirWriteOp::OpenRound {
+                collection: PimdirCollectionId(id.into()),
+                scope: PimdirScope::unbounded(),
+                band: false,
+            },
+            PimdirWriteOp::CloseRound {
+                collection: PimdirCollectionId(id.into()),
+                coverage: PimdirScope::unbounded(),
+                checkpoint: Some(PimdirCheckpoint(b"0".to_vec())),
+            },
+        ];
+        owner.write(round).unwrap();
+    }
+
+    /// An account over a pimdir store, its session open.
+    struct Opened {
+        /// The client of its unified commands.
+        client: Client,
+        /// The store as the raw commands read it, opened apart: a failed
+        /// capability drops the session it ran on.
+        session: PimdirPimSession,
+    }
+
+    impl Opened {
+        /// Opens the store at `root`, reading `account`.
+        fn new(root: &Path, account: Option<&str>) -> Result<Self> {
+            let config = AccountConfig {
+                pimdir: Some(PimdirConfig {
+                    root: root.to_path_buf(),
+                    account: account.map(String::from),
+                }),
+                ..Default::default()
+            };
+            let loaded = LoadedAccount::new(Config::default(), String::from("a"), config);
+            let mut client = Client::unified(&loaded, Backend::Auto)?;
+            client.open(Backend::Pimdir)?;
+
+            let Some(Binding::Pimdir(endpoint)) = client.backends.pim.get("pimdir") else {
+                unreachable!("no pimdir backend");
+            };
+            let session = PimdirPimSession::open(&endpoint.config).unwrap();
+
+            Ok(Self { client, session })
+        }
+
+        /// The view the raw commands run on.
+        fn raw(&self) -> PimdirClient<'_> {
+            PimdirClient {
+                session: &self.session,
+                name: &self.client.name,
+                account: &self.client.account,
+            }
+        }
+
+        fn list_items(
+            &mut self,
+            calendar: &str,
+            query: CalendarItemQuery<'_>,
+        ) -> Result<CalendarItemPage> {
+            self.client.list_items(calendar, None, None, query)
+        }
+
+        fn create_item(&mut self, calendar: &str, contents: Vec<u8>) -> Result<String> {
+            self.client.create_item(calendar, &contents, None)
+        }
+    }
 
     /// 2026-11-06T00:00:00Z, the instant the test index is refreshed at.
     const NOW: i64 = 1_793_923_200;
@@ -649,14 +622,10 @@ mod tests {
 
     /// An indexed store of two calendars, `cal` and `work`, one item of
     /// the latter bodiless.
-    fn indexed_store() -> (crate::pimdir::client::StoreDir, PimdirBackend) {
-        let dir = crate::pimdir::client::store_dir();
-        let store = PimdirStore::open(dir.path()).unwrap();
-        store.ensure_collection("cal", "text/calendar").unwrap();
-        store.ensure_collection("work", "text/calendar").unwrap();
-        drop(store);
+    fn indexed_store() -> (StoreDir, Opened) {
+        let dir = store_dir();
         for collection in ["cal", "work"] {
-            crate::pimdir::client::sync_from(dir.path(), None, collection);
+            synced(dir.path(), None, collection);
         }
 
         let mut backend = backend(dir.path(), None);
@@ -703,10 +672,7 @@ mod tests {
             backend.create_item(calendar, item.into_bytes()).unwrap();
         }
 
-        let mut owner = PimdirStore::open(dir.path())
-            .unwrap()
-            .for_source("caldav")
-            .unwrap();
+        let mut owner = owner(dir.path());
         assert_eq!(owner.drain().unwrap().applied, 6);
         owner
             .write(vec![PimdirWriteOp::UpsertPlacement(bodiless("work"))])
@@ -750,12 +716,8 @@ mod tests {
         }
     }
 
-    fn backend(dir: &Path, account: Option<&str>) -> PimdirBackend {
-        PimdirBackend::new(PimdirConfig {
-            root: dir.to_path_buf(),
-            account: account.map(Into::into),
-        })
-        .unwrap()
+    fn backend(dir: &Path, account: Option<&str>) -> Opened {
+        Opened::new(dir, account).unwrap()
     }
 
     /// Refreshes the index at [`NOW`], as the store's owner does.
@@ -773,22 +735,22 @@ mod tests {
         parse_query(&[text.to_string()], true).unwrap()
     }
 
-    fn page(client: &PimdirClient, text: &str, calendar: Option<&str>) -> PimdirCalendarPage {
+    fn page(client: PimdirClient, text: &str, calendar: Option<&str>) -> PimdirCalendarPage {
         let options = PimdirSearchOptions::default();
         client
-            .search_items(query(text), calendar, &options)
+            .search_items(query(text), calendar, &options, 0)
             .unwrap()
     }
 
     /// The summaries of the hits of `text`, sorted.
-    fn summaries(client: &PimdirClient, text: &str, calendar: Option<&str>) -> Vec<String> {
+    fn summaries(client: PimdirClient, text: &str, calendar: Option<&str>) -> Vec<String> {
         let hits = page(client, text, calendar).hits;
         let mut summaries: Vec<String> = hits.into_iter().filter_map(|h| h.event.summary).collect();
         summaries.sort();
         summaries
     }
 
-    fn events(client: &PimdirClient, text: &str) -> Vec<String> {
+    fn events(client: PimdirClient, text: &str) -> Vec<String> {
         summaries(client, text, None)
     }
 
@@ -801,12 +763,12 @@ mod tests {
     }
 
     /// The summaries of the events `text` matches, its days read in `zone`.
-    fn events_in(client: &PimdirClient, text: &str, zone: &str) -> Vec<String> {
+    fn events_in(client: PimdirClient, text: &str, zone: &str) -> Vec<String> {
         let options = PimdirSearchOptions {
             clock: clock(zone),
             ..Default::default()
         };
-        let page = client.search_items(query(text), None, &options).unwrap();
+        let page = client.search_items(query(text), None, &options, 0).unwrap();
 
         let mut summaries: Vec<String> = page
             .hits
@@ -819,16 +781,9 @@ mod tests {
 
     /// A store of `items` in `cal`, indexed at [`NOW`] reading floating
     /// times and dates in `zone`.
-    fn zoned_store(
-        zone: &str,
-        items: &[String],
-    ) -> (crate::pimdir::client::StoreDir, PimdirBackend) {
-        let dir = crate::pimdir::client::store_dir();
-        PimdirStore::open(dir.path())
-            .unwrap()
-            .ensure_collection("cal", "text/calendar")
-            .unwrap();
-        crate::pimdir::client::sync_from(dir.path(), None, "cal");
+    fn zoned_store(zone: &str, items: &[String]) -> (StoreDir, Opened) {
+        let dir = store_dir();
+        synced(dir.path(), None, "cal");
 
         let mut backend = backend(dir.path(), None);
         for item in items {
@@ -837,10 +792,7 @@ mod tests {
                 .unwrap();
         }
 
-        let mut owner = PimdirStore::open(dir.path())
-            .unwrap()
-            .for_source("caldav")
-            .unwrap();
+        let mut owner = owner(dir.path());
         owner.drain().unwrap();
         drop(owner);
         PimdirIndex::open(dir.path())
@@ -861,7 +813,7 @@ mod tests {
     #[test]
     fn status_counts_what_a_listing_walks() {
         let (_dir, mut backend) = indexed_store();
-        let status = backend.status().unwrap();
+        let status = backend.raw().status().unwrap();
 
         for calendar in &status.calendars {
             let items = backend
@@ -887,7 +839,7 @@ mod tests {
     #[test]
     fn a_hit_the_store_cannot_read_is_an_item_error() {
         let (dir, backend) = indexed_store();
-        let found = page(&backend.client, "budget", None);
+        let found = page(backend.raw(), "budget", None);
         let offsite = found
             .hits
             .iter()
@@ -897,7 +849,7 @@ mod tests {
         // NOTE: a summary column of the wrong type, which the store's
         // CHECKs refuse unless told to ignore them, fails the item's read
         // alone, the index answering from its own tables.
-        let conn = rusqlite::Connection::open(dir.path().join("pimdir.db")).unwrap();
+        let conn = Connection::open(dir.path().join("pimdir.db")).unwrap();
         conn.execute_batch("PRAGMA ignore_check_constraints = ON")
             .unwrap();
         let seq: i64 = offsite.id.parse().unwrap();
@@ -906,7 +858,7 @@ mod tests {
         assert_eq!(conn.execute(sql, [seq]).unwrap(), 1);
         drop(conn);
 
-        let found = page(&backend.client, "budget", None);
+        let found = page(backend.raw(), "budget", None);
         let summaries: Vec<&str> = found
             .hits
             .iter()
@@ -926,7 +878,7 @@ mod tests {
     fn a_word_of_a_description_is_found_with_its_snippet() {
         let (_dir, backend) = indexed_store();
 
-        let hits = page(&backend.client, "quarter", None).hits;
+        let hits = page(backend.raw(), "quarter", None).hits;
         assert_eq!(hits.len(), 1);
         let hit = &hits[0];
         assert_eq!(hit.event.summary.as_deref(), Some("Offsite"));
@@ -939,20 +891,20 @@ mod tests {
         );
         assert_eq!(hit.event.start.as_deref(), Some("2026-11-07T00:30:00Z"));
         let read = backend
-            .client
+            .session
             .reader
             .get_item("cal", hit.event.id.parse().unwrap())
             .unwrap()
             .unwrap();
         assert_eq!(read.link_id.0, "offsite@example.org");
 
-        assert_eq!(events(&backend.client, "location:lisbon"), ["Offsite"]);
+        assert_eq!(events(backend.raw(), "location:lisbon"), ["Offsite"]);
         assert_eq!(
-            events(&backend.client, "attendee:carol@example.org"),
+            events(backend.raw(), "attendee:carol@example.org"),
             ["Offsite"]
         );
         assert_eq!(
-            events(&backend.client, "organizer:alice@example.org"),
+            events(backend.raw(), "organizer:alice@example.org"),
             ["Offsite"]
         );
     }
@@ -961,9 +913,9 @@ mod tests {
     fn a_weekly_series_begun_years_ago_is_found_on_a_later_week() {
         let (_dir, backend) = indexed_store();
 
-        assert_eq!(events(&backend.client, "date:2026-11-09"), ["Stand-up"]);
-        assert_eq!(events(&backend.client, "date:2026-11-16"), ["Stand-up"]);
-        assert!(events(&backend.client, "date:2026-11-10").is_empty());
+        assert_eq!(events(backend.raw(), "date:2026-11-09"), ["Stand-up"]);
+        assert_eq!(events(backend.raw(), "date:2026-11-16"), ["Stand-up"]);
+        assert!(events(backend.raw(), "date:2026-11-10").is_empty());
     }
 
     #[test]
@@ -975,7 +927,7 @@ mod tests {
              DTEND;TZID=Europe/Paris:20261107T013000\r\nSUMMARY:Late call\r\n",
         );
         let (_dir, backend) = zoned_store("Europe/Paris", &[late]);
-        let client = &backend.client;
+        let client = backend.raw();
 
         assert_eq!(
             events_in(client, "date:2026-11-07", "Europe/Paris"),
@@ -1000,8 +952,8 @@ mod tests {
         );
 
         for zone in ["Europe/Paris", "America/New_York"] {
-            let (_dir, backend) = zoned_store(zone, std::slice::from_ref(&holiday));
-            let client = &backend.client;
+            let (_dir, backend) = zoned_store(zone, slice::from_ref(&holiday));
+            let client = backend.raw();
 
             assert_eq!(events_in(client, "date:2026-11-07", zone), ["Holiday"]);
             assert!(
@@ -1021,13 +973,13 @@ mod tests {
     #[test]
     fn an_index_read_in_another_zone_is_named() {
         let (_dir, backend) = indexed_store();
-        let client = &backend.client;
+        let client = backend.raw();
         let zones = |text: &str, clock: PimdirSearchClock| {
             let options = PimdirSearchOptions {
                 clock: clock.clone(),
                 ..Default::default()
             };
-            let page = client.search_items(query(text), None, &options).unwrap();
+            let page = client.search_items(query(text), None, &options, 0).unwrap();
             let count = client.count_items(query(text), None, &clock).unwrap();
             assert_eq!(page.zones, count.zones);
             assert_eq!(page.coverage.zone_differs, page.zones.is_some());
@@ -1060,11 +1012,11 @@ mod tests {
     fn a_search_reads_events_alone() {
         let (_dir, backend) = indexed_store();
 
-        assert_eq!(events(&backend.client, "budget"), ["Offsite", "Planning"]);
-        assert!(events(&backend.client, "status:in-process").is_empty());
+        assert_eq!(events(backend.raw(), "budget"), ["Offsite", "Planning"]);
+        assert!(events(backend.raw(), "status:in-process").is_empty());
 
         let count = backend
-            .client
+            .raw()
             .count_items(query("budget"), None, &PimdirSearchClock::default())
             .unwrap();
         assert_eq!(count.count, 2);
@@ -1074,7 +1026,7 @@ mod tests {
     fn a_bodiless_event_matches_on_its_summary() {
         let (_dir, backend) = indexed_store();
 
-        let invoice = page(&backend.client, "invoice", None);
+        let invoice = page(backend.raw(), "invoice", None);
         let hits = &invoice.hits;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].matched, Some(PimdirCalendarMatched::Summary));
@@ -1100,22 +1052,21 @@ mod tests {
     #[test]
     fn a_bodiless_event_lists_from_its_summary() {
         let (_dir, mut backend) = indexed_store();
-        let range = crate::shared::item::CalendarTimeRange {
+        let range = CalendarTimeRange {
             start: Some("20261120T000000Z".into()),
             end: Some("20261121T000000Z".into()),
         };
 
         for range in [None, Some(&range)] {
-            let query = crate::shared::item::CalendarItemQuery {
+            let query = CalendarItemQuery {
                 range,
                 ..Default::default()
             };
             let listed = backend.list_items("work", query).unwrap();
             let mut errors = Vec::new();
-            let (events, _) =
-                crate::shared::event::Event::read_all(&listed.items, &mut errors, |item| {
-                    crate::shared::event::Event::try_occurrences(item, range)
-                });
+            let (events, _) = Event::read_all(&listed.items, &mut errors, |item| {
+                Event::try_occurrences(item, range)
+            });
 
             let invoice = events
                 .iter()
@@ -1130,7 +1081,7 @@ mod tests {
     #[test]
     fn a_calendar_narrows_the_hits_and_the_coverage() {
         let (_dir, backend) = indexed_store();
-        let client = &backend.client;
+        let client = backend.raw();
 
         assert_eq!(summaries(client, "budget", Some("work")), ["Planning"]);
         assert_eq!(summaries(client, "budget", Some("cal")), ["Offsite"]);
@@ -1156,7 +1107,7 @@ mod tests {
     #[test]
     fn a_bodiless_event_counts_against_a_term_reading_its_body_alone() {
         let (_dir, backend) = indexed_store();
-        let client = &backend.client;
+        let client = backend.raw();
 
         for text in ["date:2026-11", "budget"] {
             let read = page(client, text, None).coverage;
@@ -1187,7 +1138,7 @@ mod tests {
     fn a_range_outside_the_horizon_is_reported() {
         let (_dir, backend) = indexed_store();
 
-        let past = page(&backend.client, "date:2030", None).coverage;
+        let past = page(backend.raw(), "date:2030", None).coverage;
         assert!(past.horizon_left);
         assert!(!past.complete);
         assert!(
@@ -1195,7 +1146,7 @@ mod tests {
             "{past}"
         );
 
-        let within = page(&backend.client, "date:2026-11-09", Some("cal")).coverage;
+        let within = page(backend.raw(), "date:2026-11-09", Some("cal")).coverage;
         assert!(!within.horizon_left);
     }
 
@@ -1209,22 +1160,19 @@ mod tests {
         );
         backend.create_item("cal", zeppelin.into_bytes()).unwrap();
 
-        let queued = page(&backend.client, "zeppelin", None);
+        let queued = page(backend.raw(), "zeppelin", None);
         assert!(
-            events(&backend.client, "zeppelin").is_empty(),
+            events(backend.raw(), "zeppelin").is_empty(),
             "a queued add is listed"
         );
         assert_eq!(queued.coverage.behind, 0);
 
-        let mut owner = PimdirStore::open(dir.path())
-            .unwrap()
-            .for_source("caldav")
-            .unwrap();
+        let mut owner = owner(dir.path());
         assert_eq!(owner.drain().unwrap().applied, 1);
         drop(owner);
-        let drained = page(&backend.client, "zeppelin", None);
+        let drained = page(backend.raw(), "zeppelin", None);
         assert!(
-            events(&backend.client, "zeppelin").is_empty(),
+            events(backend.raw(), "zeppelin").is_empty(),
             "an unindexed add is listed"
         );
         assert!(drained.coverage.behind > 0);
@@ -1236,19 +1184,14 @@ mod tests {
         );
 
         refresh(dir.path());
-        assert_eq!(events(&backend.client, "zeppelin"), ["Zeppelin ride"]);
+        assert_eq!(events(backend.raw(), "zeppelin"), ["Zeppelin ride"]);
     }
 
     #[test]
     fn a_search_reads_the_configured_account_alone() {
-        let dir = crate::pimdir::client::store_dir();
+        let dir = store_dir();
         for account in ["work", "home"] {
-            PimdirStore::open(dir.path())
-                .unwrap()
-                .for_account(account)
-                .ensure_collection(format!("{account}/cal"), "text/calendar")
-                .unwrap();
-            crate::pimdir::client::sync_from(dir.path(), Some(account), &format!("{account}/cal"));
+            synced(dir.path(), Some(account), &format!("{account}/cal"));
         }
         let (mut work, mut home) = (
             backend(dir.path(), Some("work")),
@@ -1265,16 +1208,13 @@ mod tests {
             .unwrap();
         home.create_item("home/cal", lunch("h").into_bytes())
             .unwrap();
-        let mut owner = PimdirStore::open(dir.path())
-            .unwrap()
-            .for_source("caldav")
-            .unwrap();
+        let mut owner = owner(dir.path());
         assert_eq!(owner.drain().unwrap().applied, 2);
         drop(owner);
         refresh(dir.path());
 
         for (backend, calendar) in [(&work, "work/cal"), (&home, "home/cal")] {
-            let hits = page(&backend.client, "lunch", None).hits;
+            let hits = page(backend.raw(), "lunch", None).hits;
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].event.calendar_id, calendar);
         }
@@ -1347,13 +1287,13 @@ mod tests {
         let assert_coded = |code| {
             let options = PimdirSearchOptions::default();
             let err = backend
-                .client
-                .search_items(query("budget"), None, &options)
+                .raw()
+                .search_items(query("budget"), None, &options, 0)
                 .err()
                 .unwrap();
             assert_eq!(code_of(&err), Some(code), "{err:#}");
             let count = backend
-                .client
+                .raw()
                 .count_items(query("budget"), None, &PimdirSearchClock::default())
                 .err()
                 .unwrap();
@@ -1367,11 +1307,11 @@ mod tests {
 
         // NOTE: another store's index reads as outdated.
         let (other, _) = indexed_store();
-        std::fs::copy(other.path().join("index.db"), &index).unwrap();
+        fs::copy(other.path().join("index.db"), &index).unwrap();
         assert_coded(ErrorCode::IndexOutdated);
 
         refresh(dir.path());
-        let db = rusqlite::Connection::open(&index).unwrap();
+        let db = Connection::open(&index).unwrap();
         db.execute_batch(
             "PRAGMA ignore_check_constraints = ON;
              UPDATE index_meta SET format_version = 'search-draft-08';",
@@ -1382,7 +1322,7 @@ mod tests {
         assert!(err.contains("search-draft-08"), "{err}");
 
         for name in ["index.db", "index.db-wal", "index.db-shm"] {
-            let _ = std::fs::remove_file(dir.path().join(name));
+            let _ = fs::remove_file(dir.path().join(name));
         }
         assert_coded(ErrorCode::IndexMissing);
         assert!(!index.exists(), "the index was built");
@@ -1440,7 +1380,7 @@ mod tests {
 
         assert_eq!(
             serde_json::to_value(&coverage).unwrap(),
-            serde_json::json!({
+            json!({
                 "complete": false,
                 "bodiless": 2,
                 "missing": 5,

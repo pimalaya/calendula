@@ -15,7 +15,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::pimdir::{
-    backend::PimdirBackend,
+    client::PimdirClient,
     queue::{list::PimdirQueueRow, uncancellable},
 };
 
@@ -53,20 +53,20 @@ pub struct PimdirQueueShowCommand {
 
 impl PimdirQueueShowCommand {
     /// Looks the row up in the account's queue and receipts.
-    pub fn execute(self, printer: &mut impl Printer, backend: PimdirBackend) -> Result<()> {
-        let handle = backend.named(&self.row)?;
+    pub fn execute(self, printer: &mut impl Printer, client: PimdirClient) -> Result<()> {
+        let handle = client.named(&self.row)?;
 
-        let output = match backend.queue_row(&self.row)? {
+        let output = match client.queue_row(&self.row)? {
             PimdirActionStatus::Pending { collection, .. } => {
-                let row = backend.listed_row(&handle, &collection)?;
+                let row = client.listed_row(&handle, &collection)?;
                 PimdirQueueShowOutput::listed(row, PimdirQueueState::Pending)
             }
             PimdirActionStatus::Parked { collection, .. } => {
-                let row = backend.listed_row(&handle, &collection)?;
+                let row = client.listed_row(&handle, &collection)?;
                 PimdirQueueShowOutput::listed(row, PimdirQueueState::Parked)
             }
             PimdirActionStatus::Unconfirmed { collection, .. } => {
-                let row = backend.listed_row(&handle, &collection)?;
+                let row = client.listed_row(&handle, &collection)?;
                 PimdirQueueShowOutput::listed(row, PimdirQueueState::Unconfirmed)
             }
             PimdirActionStatus::Applied {
@@ -76,7 +76,7 @@ impl PimdirQueueShowCommand {
                 refusals,
             } => {
                 let summary = match (&collection, seq) {
-                    (Some(collection), Some(seq)) => backend.summary(collection, seq),
+                    (Some(collection), Some(seq)) => client.summary(collection, seq),
                     _ => None,
                 };
 
@@ -281,8 +281,9 @@ impl fmt::Display for PimdirQueueShowOutput {
 #[cfg(test)]
 mod tests {
     use io_pimdir::codec::PimdirStoreIdentity;
+    use serde_json::{Value, json};
 
-    use super::*;
+    use crate::pimdir::queue::show::*;
 
     const STORE: &str = "e2646df031cd876334410c4df14ebd86";
 
@@ -312,7 +313,7 @@ mod tests {
         let json = serde_json::to_value(&row).unwrap();
         assert_eq!(
             json,
-            serde_json::json!({
+            json!({
                 "row": 12,
                 "handle": format!("{STORE}.1.12"),
                 "kind": null,
@@ -357,8 +358,8 @@ mod tests {
 
         let object = expected.as_object_mut().unwrap();
         object.insert("state".into(), "pending".into());
-        object.insert("appliedAt".into(), serde_json::Value::Null);
-        object.insert("refusals".into(), serde_json::json!([]));
+        object.insert("appliedAt".into(), Value::Null);
+        object.insert("refusals".into(), json!([]));
         let listed: Vec<String> = object.keys().cloned().collect();
         assert_eq!(json, expected);
 
@@ -425,7 +426,7 @@ mod tests {
         assert_eq!(json["state"], "applied");
         assert_eq!(
             json["refusals"],
-            serde_json::json!([{
+            json!([{
                 "collection": "work",
                 "source": "caldav",
                 "reason": "403 Forbidden",
@@ -456,7 +457,7 @@ mod tests {
 
         let json = serde_json::to_value(&row).unwrap();
         assert_eq!(json["state"], "applied");
-        assert_eq!(json["collection"], serde_json::Value::Null);
+        assert_eq!(json["collection"], Value::Null);
         assert!(row.to_string().contains("deleted since"), "{row}");
     }
 }

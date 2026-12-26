@@ -13,15 +13,17 @@
 //! names of the POSIX locale.
 
 use std::{
+    array,
     borrow::Cow,
     collections::BTreeMap,
+    env,
     fmt::{self, Write},
 };
 
 use anyhow::{Result, anyhow, bail};
 use chrono::{Datelike, Local, Locale, Months, NaiveDate, NaiveDateTime};
 use clap::Parser;
-use ical::component::IcalComponentKind;
+use io_pim::calendar::PimComponentKind;
 use jiff::tz::TimeZone;
 use pimalaya_cli::{error::ItemErrors, printer::Printer, sanitize};
 use schemars::{JsonSchema, Schema, SchemaGenerator};
@@ -29,15 +31,15 @@ use serde::{Serialize, Serializer, ser::SerializeStruct};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
-    capability::Capability,
-    error::{self, ItemError},
+    client::Client,
+    error::item::{ItemError, partial_when},
     shared::{
         arg::CalendarIdArg,
-        client::CalendarClient,
         event::{Event, list::local_zone},
         item::{CalendarItemQuery, CalendarTimeRange},
     },
 };
+use io_pim::capability::PimCapability;
 
 const DAYS_IN_WEEK: usize = 7;
 const MAXDAYS: usize = 42;
@@ -147,8 +149,8 @@ pub struct EventAgendaCommand {
 }
 
 impl EventAgendaCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: &mut CalendarClient) -> Result<()> {
-        client.require(&[Capability::EventList])?;
+    pub fn execute(self, printer: &mut impl Printer, client: &mut Client) -> Result<()> {
+        client.require(&[PimCapability::EventList])?;
 
         let now = Local::now();
 
@@ -302,7 +304,7 @@ impl EventAgendaCommand {
         };
         let query = CalendarItemQuery {
             range: range.as_ref(),
-            kind: Some(IcalComponentKind::VEvent),
+            kind: Some(PimComponentKind::Event),
             ..Default::default()
         };
         let listed = client.list_items(&calendar_id, None, None, query)?;
@@ -321,7 +323,7 @@ impl EventAgendaCommand {
 
         let output = EventAgendaOutput::new(grid, ctl.events, errors).with_locale(ctl.names.locale);
         printer.out(&output)?;
-        error::partial_when(&output.errors)
+        partial_when(&output.errors)
     }
 }
 
@@ -381,7 +383,7 @@ const DAYS_IN_MONTH: [[usize; 13]; 2] = [
 fn time_locale() -> Locale {
     let var = ["LC_ALL", "LC_TIME", "LANG"]
         .iter()
-        .filter_map(|name| std::env::var(name).ok())
+        .filter_map(|name| env::var(name).ok())
         .find(|value| !value.is_empty());
 
     var.map_or(Locale::POSIX, |value| parse_locale(&value))
@@ -406,11 +408,11 @@ impl Names {
     fn new(locale: Locale) -> Self {
         // Any year works: only the names are read. 2023-01-01 is a
         // Sunday, so the weekdays come out Sunday first.
-        let months = std::array::from_fn(|i| {
+        let months = array::from_fn(|i| {
             let date = NaiveDate::from_ymd_opt(2023, i as u32 + 1, 1).unwrap();
             date.format_localized("%B", locale).to_string()
         });
-        let weekdays = std::array::from_fn(|i| {
+        let weekdays = array::from_fn(|i| {
             let date = NaiveDate::from_ymd_opt(2023, 1, i as u32 + 1).unwrap();
             let abbr = date.format_localized("%a", locale).to_string();
             cut_to_width(&abbr, 2)
@@ -1157,7 +1159,7 @@ mod tests {
     use chrono::NaiveDate;
     use serde_json::to_string;
 
-    use super::*;
+    use crate::shared::event::agenda::*;
     use crate::shared::item::CalendarItem;
 
     fn instant(hour: u32) -> NaiveDateTime {

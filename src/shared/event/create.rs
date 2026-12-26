@@ -13,15 +13,15 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::{
-    capability::Capability,
+    client::Client,
     shared::{
         arg::{CalendarIdArg, IcalComposerArgs, SendUpdatesArg},
-        client::CalendarClient,
         composer::IcalComposer,
         event::{ensure_event_source, fields::EventFieldsArgs},
         ical::{blank_event, ensure_valid, read_source},
     },
 };
+use io_pim::capability::PimCapability;
 
 /// Add a new event to a calendar, from an iCalendar source.
 ///
@@ -64,17 +64,13 @@ pub struct EventCreateCommand {
 }
 
 impl EventCreateCommand {
-    pub fn execute(
-        mut self,
-        printer: &mut impl Printer,
-        client: &mut CalendarClient,
-    ) -> Result<()> {
-        let mut capabilities = vec![Capability::EventAdd];
+    pub fn execute(mut self, printer: &mut impl Printer, client: &mut Client) -> Result<()> {
+        let mut capabilities = vec![PimCapability::EventAdd];
         if self.fields.online_meeting {
-            capabilities.push(Capability::OnlineMeeting);
+            capabilities.push(PimCapability::EventAddOnlineMeeting);
         }
         if self.send_updates.send_updates.is_some() {
-            capabilities.push(Capability::SchedulingSendUpdates);
+            capabilities.push(PimCapability::EventUpdateSendUpdates);
         }
         client.require(&capabilities)?;
 
@@ -106,7 +102,7 @@ impl EventCreateCommand {
                 ensure_valid(&seed)?;
             }
 
-            let id = client.create_item(&calendar_id, seed, self.send_updates.send_updates)?;
+            let id = client.create_item(&calendar_id, &seed, self.send_updates.send_updates)?;
             return printer.out(EventCreateOutput::Created(EventCreatedOutput {
                 id,
                 queued: client.queues_writes(),
@@ -126,7 +122,7 @@ impl EventCreateCommand {
 
         let created = client.create_item(
             &calendar_id,
-            draft.contents.clone(),
+            &draft.contents,
             self.send_updates.send_updates,
         );
         let id = draft.finish(created)?;
@@ -188,17 +184,19 @@ impl fmt::Display for EventCreatedOutput {
 #[cfg(all(test, feature = "vdir"))]
 mod tests {
     use core::fmt;
+    use std::fs;
 
     use anyhow::Result;
     use clap::Parser;
-    use pimalaya_cli::printer::Printer;
+    use pimalaya_cli::{output::Bytes, printer::Printer};
     use serde::Serialize;
 
-    use super::EventCreateCommand;
     use crate::{
         backend::Backend,
+        client::Client,
         config::{AccountConfig, Config, VdirConfig},
-        shared::{client::CalendarClient, item::CalendarItemQuery},
+        session::LoadedAccount,
+        shared::{event::create::EventCreateCommand, item::CalendarItemQuery},
     };
 
     /// A printer dropping what it is handed.
@@ -209,11 +207,11 @@ mod tests {
             Ok(())
         }
 
-        fn event<T: std::fmt::Display + serde::Serialize>(&mut self, _event: T) -> Result<()> {
+        fn event<T: fmt::Display + Serialize>(&mut self, _event: T) -> Result<()> {
             Ok(())
         }
 
-        fn out_bytes(&mut self, _bytes: pimalaya_cli::output::Bytes) -> Result<()> {
+        fn out_bytes(&mut self, _bytes: Bytes) -> Result<()> {
             Ok(())
         }
 
@@ -225,7 +223,7 @@ mod tests {
     #[test]
     fn an_online_meeting_is_refused_off_pimdir_by_name() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("cal")).unwrap();
+        fs::create_dir(dir.path().join("cal")).unwrap();
         let client = || {
             let account = AccountConfig {
                 vdir: Some(VdirConfig {
@@ -233,7 +231,8 @@ mod tests {
                 }),
                 ..Default::default()
             };
-            CalendarClient::new(Config::default(), "a".into(), account, Backend::Auto).unwrap()
+            let loaded = LoadedAccount::new(Config::default(), "a".into(), account);
+            Client::unified(&loaded, Backend::Auto).unwrap()
         };
 
         let command = EventCreateCommand::try_parse_from([

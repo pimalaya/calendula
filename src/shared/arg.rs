@@ -3,6 +3,7 @@
 //! Clap arguments reused across the unified API commands.
 
 use clap::{Parser, ValueEnum};
+use io_pim::calendar::PimSendUpdates;
 
 /// The calendar a shared-API command operates on.
 ///
@@ -62,4 +63,14 @@ pub enum SendUpdates {
     ExternalOnly,
     /// Nobody.
     None,
+}
+
+impl From<SendUpdates> for PimSendUpdates {
+    fn from(who: SendUpdates) -> Self {
+        match who {
+            SendUpdates::All => Self::All,
+            SendUpdates::ExternalOnly => Self::ExternalOnly,
+            SendUpdates::None => Self::None,
+        }
+    }
 }

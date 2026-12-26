@@ -7,18 +7,21 @@ use anyhow::Result;
 use clap::Subcommand;
 use pimalaya_cli::printer::Printer;
 
-use crate::gcal::{
-    acl::GcalAclCommand,
-    calendars::GcalCalendarListCommand,
-    client::GcalClient,
-    colors::GcalColorsCommand,
-    events::{
-        GcalEventsCommand, instances::GcalInstancesCommand, move_event::GcalMoveCommand,
-        quick_add::GcalQuickAddCommand,
+use crate::{
+    gcal::{
+        acl::GcalAclCommand,
+        calendars::GcalCalendarListCommand,
+        client::{self, GcalClient},
+        colors::GcalColorsCommand,
+        events::{
+            GcalEventsCommand, instances::GcalInstancesCommand, move_event::GcalMoveCommand,
+            quick_add::GcalQuickAddCommand,
+        },
+        free_busy::GcalFreeBusyCommand,
+        request::GcalRequestCommand,
+        settings::GcalSettingsCommand,
     },
-    free_busy::GcalFreeBusyCommand,
-    request::GcalRequestCommand,
-    settings::GcalSettingsCommand,
+    shared::refusal,
 };
 
 /// Google Calendar-specific API.
@@ -73,6 +76,6 @@ impl GcalCommand {
             Self::QuickAdd(cmd) => cmd.execute(printer, client),
         };
 
-        crate::shared::refusal::print(printer, &[crate::gcal::client::refusal], result)
+        refusal::print(printer, &[client::refusal], result)
     }
 }

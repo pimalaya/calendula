@@ -50,10 +50,10 @@ fn a_failed_backend_prints_the_report_and_exits_3() {
     assert_eq!(output.status.code(), Some(3), "{stdout}");
 
     let mut lines = stdout.lines();
-    assert_eq!(lines.next(), Some("Account:  test"), "{stdout}");
-    assert_eq!(lines.next(), Some("vdir:     OK"), "{stdout}");
+    let head = "1/2 backends of test answered, failed:";
+    assert_eq!(lines.next(), Some(head), "{stdout}");
     let pimdir = lines.next().unwrap_or_default();
-    assert!(pimdir.starts_with("pimdir:   FAIL ("), "{stdout}");
+    assert!(pimdir.starts_with("pimdir:  FAIL ("), "{stdout}");
     assert_eq!(lines.next(), None, "{stdout}");
 }
 
@@ -62,9 +62,17 @@ fn a_failed_backend_prints_the_report_and_exits_3() {
 fn a_failed_backend_is_the_json_result_with_its_code() {
     let home = account();
     let output = run(home.path(), &["--json", "account", "check"]);
-    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let lines = serde_json::Deserializer::from_slice(&output.stdout).into_iter();
+    let lines: Vec<Value> = lines.map(Result::unwrap).collect();
+    let [first, second, json] = &lines[..] else {
+        panic!("not two events and a result: {lines:?}");
+    };
 
     assert_eq!(output.status.code(), Some(3), "{json}");
+    for (event, backend) in [(first, "vdir"), (second, "pimdir")] {
+        assert_eq!(event["event"], "backend-checked", "{event}");
+        assert_eq!(event["backend"], backend, "{event}");
+    }
     assert_eq!(json["accounts"][0]["account"], "test", "{json}");
 
     let vdir = json!({"backend": "vdir", "ok": true, "code": null, "error": null, "tls": null});
@@ -84,5 +92,5 @@ fn a_passing_check_exits_0() {
     let stdout = String::from_utf8(output.stdout).unwrap();
 
     assert_eq!(output.status.code(), Some(0), "{stdout}");
-    assert_eq!(stdout, "Account:  test\nvdir:     OK\n");
+    assert_eq!(stdout, "1/1 backends of test answered\n");
 }

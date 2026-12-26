@@ -8,7 +8,7 @@ use std::fmt;
 
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
-use io_pimdir::search::{plan::PimdirSearchCursor, query::PimdirQuery};
+use io_pim::{calendar::PimEventSearchSort, capability::PimCapability};
 use jiff::tz::TimeZone;
 use pimalaya_cli::{
     clap::args::PageTokenArg,
@@ -20,19 +20,12 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::{
-    capability::Capability,
-    error::{ItemError, partial_when},
-    pimdir::{
-        backend::PimdirBackend,
-        index::parse_query,
-        search::{PimdirSearchSortArg, page_limit, search_page},
-    },
-    shared::{
-        client::CalendarClient,
-        event::{
-            Event,
-            list::{EVENT_NOUNS, local_zone, row_times},
-        },
+    client::Client,
+    error::item::{ItemError, partial_when},
+    pimdir::index::parse_query,
+    shared::event::{
+        Event,
+        list::{EVENT_NOUNS, local_zone, row_times},
     },
 };
 
@@ -93,14 +86,14 @@ pub struct EventSearchCommand {
 
 impl EventSearchCommand {
     /// Searches the events in scope and prints one page of them.
-    pub fn execute(self, printer: &mut impl Printer, client: &mut CalendarClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: &mut Client) -> Result<()> {
         let words = self.query.join(" ");
-        let query = parse_query(&self.query, printer.is_json())?;
+        parse_query(&self.query, printer.is_json())?;
 
-        client.require(&[Capability::EventSearch])?;
+        client.require(&[PimCapability::EventSearch])?;
 
         let search = EventSearch {
-            query,
+            query: words.clone(),
             calendar: self.calendar.clone(),
             sort: self.sort,
             page_size: self.page_size,
@@ -160,10 +153,21 @@ pub enum EventSearchSort {
     Relevance,
 }
 
+impl From<EventSearchSort> for PimEventSearchSort {
+    fn from(sort: EventSearchSort) -> Self {
+        match sort {
+            EventSearchSort::NewestFirst => Self::NewestFirst,
+            EventSearchSort::OldestFirst => Self::OldestFirst,
+            EventSearchSort::Title => Self::Title,
+            EventSearchSort::Relevance => Self::Relevance,
+        }
+    }
+}
+
 /// A search as the command asks it of a backend.
 pub struct EventSearch {
-    /// The parsed query.
-    pub query: PimdirQuery,
+    /// The query, which parses.
+    pub query: String,
     /// The calendar searched, every one of the account's when `None`.
     pub calendar: Option<String>,
     /// The order of the events.
@@ -237,35 +241,4 @@ impl fmt::Display for EventSearchOutput {
 
         write!(f, "{listing}")
     }
-}
-
-/// The page of `search` the pimdir store's index answers, as `pimdir
-/// search` pages it: its token is the index's cursor, and `complete` its
-/// coverage verdict.
-pub fn pimdir_page(backend: &PimdirBackend, search: &EventSearch) -> Result<EventSearchPage> {
-    let sort = match search.sort {
-        EventSearchSort::NewestFirst => PimdirSearchSortArg::NewestFirst,
-        EventSearchSort::OldestFirst => PimdirSearchSortArg::OldestFirst,
-        EventSearchSort::Title => PimdirSearchSortArg::Title,
-        EventSearchSort::Relevance => PimdirSearchSortArg::Relevance,
-    };
-    let size = page_limit(backend, search.page_size);
-    let (found, page) = search_page(
-        backend,
-        search.query.clone(),
-        search.calendar.as_deref(),
-        sort,
-        size,
-        search.page,
-        search.token.as_deref(),
-    )?;
-
-    Ok(EventSearchPage {
-        events: found.hits.into_iter().map(|hit| hit.event).collect(),
-        page,
-        size,
-        next_page: found.next.as_ref().map(PimdirSearchCursor::token),
-        complete: found.coverage.complete,
-        errors: found.errors,
-    })
 }

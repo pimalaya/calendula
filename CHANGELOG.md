@@ -6,9 +6,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Added a warning when the `.well-known/caldav` probe of a bare `caldav.server` moves the DAV root to another origin, which then receives the credential: the warning names both origins.
+
+### Changed
+
+- Changed the minimum Rust version to 1.92.
+- Changed every coroutine to run on one io-free catalogue over the std host of each domain (io-net-std, io-fs-std, io-env-std, io-process-std, io-random-std, io-time-std), pimalaya-stream and io-proxy gone: the configuration loading, the secret commands and every backend run on it, through the libraries' extension traits rather than their clients.
+- Changed the `tls` and `proxy` tables to pimalaya-config's shared ones, read as before: the same keys, an unknown one refused by serde alone.
+- Changed a CalDAV `auth.basic.username` holding a colon, which the `user:password` pair of Basic cannot carry, to be refused before connecting.
+- Changed every network backend (CalDAV, JMAP, Google Calendar, Microsoft Graph) to wait one minute at most for the connect, the TLS handshake, each read and each write, each socket operation its own budget. A read already waited a minute; a connect or a write slower than that now fails.
+- Changed CalDAV, JMAP, Google Calendar and Microsoft Graph to send a read (`GET`, `PROPFIND`, `REPORT`) again once, on a new connection, when the reused connection it went out on closed before any answer. A write (`PUT`, `DELETE`, `PROPPATCH`, `MKCALENDAR`, `POST`, `PATCH`) is never sent twice, its first attempt possibly landed: it fails with the network error, where CalDAV sent it again. A request lost on the new connection it opened is not sent again either, so `account check` on a pinned CalDAV `home` whose server drops that first connection now fails its row.
+- Changed JMAP to send each request to the origin the session names for it (`apiUrl`, `uploadUrl`, `downloadUrl`, RFC 8620 section 2), keeping one connection per origin, and to refuse a session read over `https` naming another scheme. A server naming a host Calendula cannot reach (a container's own name) now fails with a network error.
+- Changed Google Calendar, Microsoft Graph and a CalDAV `home` to connect at their first request rather than when their client is built.
+- Changed the redirects a CalDAV discovery or a JMAP session discovery reads to 301, 302, 303, 307 and 308 alone, and the refused CalDAV redirect to read `WebDAV server returned unexpected redirect to <url>`.
+- Changed the errors of the backend libraries to read as their chain, one level per message, the causes in `sources`, and a vdir filesystem failure to read `Vdir filesystem request on <path> failed`, its cause in io-fs's words (`Permission denied on path` for `Permission denied (os error 13)`). A refused connection reads `HTTP send failed: cannot connect`, then `connect <address>` (or `connect socks5 proxy <address>`, `connect http proxy <address>`) further down the chain, where it began with that address. A JMAP call refused `forbidden` is now coded `permission-denied`, and a JMAP session read refused with 403, 429 or 507 `permission-denied`, `rate-limited` or `quota-exceeded`, each `null` before. Other codes and the exit statuses are unchanged.
+- Changed the unified commands to run on io-pim's endpoints over the backends of the new io-pim-backends crate, each protocol's logic moved to its library (internal, no other visible change).
+- **BREAKING**: Changed `account check` to print a `backend-checked` event as soon as each backend is checked (`{"event": "backend-checked", account, backend, ok, code, error, tls}`, one JSON line each under `--json`, `Checking <backend>… OK` on a terminal), then the result, whose text is now a count, `<answered>/<total> backends of <account> answered`, followed by each failed backend and why. The JSON result keeps its shape, its backends now in the order `auto` tries them, `gcal` before `msgraph`.
+- **BREAKING**: Changed `account capability` to name `backends`, a list, in place of `backend`: the one backend the unified commands run on, or an empty list when the account configures none that `--backend` allows.
+- Changed the details of `account capability`, of the `Backends:` footer of `--help` and of the capability refusals to short reasons of 50 characters at most.
+- Changed `--help` and `account capability`, in a build leaving backends out, to name the backends it carries alone.
+- Changed a REPL or MCP session to load the account once, run a password or token command once and connect each backend once for the unified commands and once for the raw ones, as long as its commands succeed, where every raw command did it all again. A failed command forgets the account, its secrets and the connections of the raw commands, so a corrected configuration is still picked up without a restart; a file changed while every command succeeds is not.
+- Changed JMAP, Google Calendar and Microsoft Graph, in a REPL or MCP session, to open another connection when the server closed the idle one, writes included, where the command failed.
+- Changed the log target of the warnings of a backend to `calendula::error::note`, whatever the backend, where each came under the module of its protocol.
+- Changed three refusals to come before anything connects: a colour cleared on Google Calendar, guests to mail on an event another organizer holds, and a Microsoft Graph window reaching past the year 9999.
+- Changed the ALPN identifiers of each HTTP backend to be offered under native-tls too, where only rustls offered them.
+- Changed the vdir backend to flush each file it writes and its directory before reporting the write done, staging it on a temporary file named at random that is never replaced.
+- Changed the `rustls-ring`, `rustls-aws`, `native-tls` and `vendored` features to enable io-net-std's alone, the io-* crates declaring no TLS feature any more, and only when a network backend is built: a build without one builds no network host.
+- Changed a build without a network backend (`--no-default-features --features rustls-ring,vdir` or `pimdir`) to read the account's `tls` and `proxy` tables as any build does, where it loaded them unread: a malformed one (`tls.client.cert` without its `key`, an unknown key) is now refused there too.
+
 ### Fixed
 
+- Fixed a JMAP request the server refuses with a 507 having no error code: it is `quota-exceeded`.
 - Fixed the unit tests binding or connecting a loopback socket, which failed in a build sandbox without network, such as the Nix one on macOS: the CalDAV account check runs over a scripted stream, and the proxy tests moved to the integration suite.
+- Fixed a proxy URL's username and password being sent percent-encoded, so `al%40ice` now authenticates as `al@ice`, and `http://proxy:80` reaching port 8080 where it names port 80.
+
+### Security
+
+- Fixed a proxy named `https://`, in `proxy.url` or in a proxy environment variable, being reached as a plain HTTP proxy, its `Proxy-Authorization` sent in clear: Calendula speaks no TLS to a proxy, so such a URL is now refused. A proxy speaking plain HTTP is named `http://`.
+- Fixed a connection taking its proxy from the environment skipping a first proxy variable (`all_proxy` before `https_proxy`, lowercase before uppercase) that is not a proxy URL, going on to the next variable and finally connecting directly: the connection now fails naming the variable.
+- Fixed proxy credentials that could never authenticate being sent anyway, a SOCKS5 username without a password sending an empty password: they are now refused before connecting.
+- Fixed a series counting its occurrences far (`RRULE:FREQ=SECONDLY;COUNT=2000000000`) holding every listing with a range for a minute or more: it is walked up to the step limit of any series, then left out of the range.
 
 ## [1.0.0] - 2026-11-26
 

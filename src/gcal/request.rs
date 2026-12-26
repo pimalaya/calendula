@@ -5,8 +5,10 @@
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use io_gcal::v3::send::{GCAL_API_BASE, GcalSend, GcalSendOutput};
+use io_gcal::v3::send::{GCAL_API_BASE, gcal_request, gcal_request_json};
+use io_http::rfc9110::request::HttpRequest;
 use pimalaya_cli::printer::Printer;
+use secrecy::SecretString;
 use serde_json::Value;
 use url::Url;
 
@@ -35,22 +37,29 @@ pub struct GcalRequestCommand {
 
 impl GcalRequestCommand {
     pub fn execute(self, printer: &mut impl Printer, mut client: GcalClient) -> Result<()> {
-        let url = resolve_url(&self.path)?;
-        let auth = client.auth.clone();
+        let auth = client.session.http_auth.clone();
+        let request = self.request(&auth)?;
+        let response: Value = client.raw(request)?;
 
-        let send: GcalSend<Value> = match self.method.to_ascii_uppercase().as_str() {
-            "GET" => GcalSend::get(&auth, url),
-            "DELETE" => GcalSend::delete(&auth, url),
-            "POST" => GcalSend::post_json(&auth, url, &parse_body(self.body.as_deref())?)?,
-            "PUT" => GcalSend::put_json(&auth, url, &parse_body(self.body.as_deref())?)?,
-            "PATCH" => GcalSend::patch_json(&auth, url, &parse_body(self.body.as_deref())?)?,
+        printer.out(RawJsonOutput { response })
+    }
+
+    /// The request the command sends, authorized by `auth`: the method
+    /// parsed, the URL resolved and the body read before anything is sent.
+    fn request(&self, auth: &SecretString) -> Result<HttpRequest> {
+        let url = resolve_url(&self.path)?;
+        let method = self.method.to_ascii_uppercase();
+
+        let request = match method.as_str() {
+            "GET" | "DELETE" => gcal_request(auth, &method, url)?,
+            "POST" | "PUT" | "PATCH" => {
+                let body = parse_body(self.body.as_deref())?;
+                gcal_request_json(auth, &method, url, &body, None)?
+            }
             other => bail!("Unsupported method `{other}` (use get/post/put/patch/delete)"),
         };
-        let out: GcalSendOutput<Value> = client.run(send)?;
 
-        printer.out(RawJsonOutput {
-            response: out.response,
-        })
+        Ok(request)
     }
 }
 
@@ -67,90 +76,48 @@ fn resolve_url(path: &str) -> Result<Url> {
 
 #[cfg(test)]
 mod tests {
-    use io_gcal::v3::client::GcalClientStd;
-    use pimalaya_cli::{
-        error::{CommonCode, code_of},
-        printer::CapturePrinter,
-    };
+    use secrecy::SecretString;
     use serde_json::json;
 
-    use super::*;
-    use crate::{
-        account::context::Account,
-        script::{self, Script},
-    };
+    use crate::{gcal::request::GcalRequestCommand, shared::raw_json::RawJsonOutput};
+
+    /// The command `method` on `path` sending `body`.
+    fn command(method: &str, path: &str, body: Option<&str>) -> GcalRequestCommand {
+        GcalRequestCommand {
+            method: method.into(),
+            path: path.into(),
+            body: body.map(Into::into),
+        }
+    }
 
     /// A path is joined onto the Calendar base, the body sent as given,
     /// and the answer prints raw under `response`.
     #[test]
     fn a_request_prints_the_raw_answer() {
-        let answer = json!({"kind": "calendar#calendar", "id": "c1", "summary": "Work"});
-        let (script, requests) = Script::new([script::response(
-            200,
-            "application/json",
-            &answer.to_string(),
-        )]);
-        let client = GcalClient::new(
-            GcalClientStd::new(script, "made-up"),
-            "perso".into(),
-            Account::default(),
+        let auth = SecretString::from("Bearer made-up");
+        let command = command("post", "/calendars", Some(r#"{"summary":"Work"}"#));
+
+        let request = command.request(&auth).unwrap();
+        assert_eq!(request.method, "POST");
+        assert_eq!(
+            request.url.as_str(),
+            "https://www.googleapis.com/calendar/v3/calendars"
         );
+        assert_eq!(request.body, br#"{"summary":"Work"}"#);
 
-        let command = GcalRequestCommand {
-            method: "post".into(),
-            path: "/calendars".into(),
-            body: Some(r#"{"summary":"Work"}"#.into()),
+        let answer = json!({"kind": "calendar#calendar", "id": "c1", "summary": "Work"});
+        let output = RawJsonOutput {
+            response: answer.clone(),
         };
-        let mut printer = CapturePrinter::default();
-        command.execute(&mut printer, client).unwrap();
-
-        assert_eq!(printer.into_single().unwrap(), json!({"response": answer}));
-
-        let requests = requests.lock().unwrap();
-        let sent = String::from_utf8_lossy(&requests[0]);
-        assert!(sent.starts_with("POST /calendar/v3/calendars "), "{sent}");
-        assert!(sent.ends_with(r#"{"summary":"Work"}"#), "{sent}");
+        let printed = serde_json::to_value(output).unwrap();
+        assert_eq!(printed, json!({"response": answer}));
     }
 
     #[test]
     fn an_unknown_method_is_refused() {
-        let (script, _) = Script::new([]);
-        let client = GcalClient::new(
-            GcalClientStd::new(script, "made-up"),
-            "perso".into(),
-            Account::default(),
-        );
-        let command = GcalRequestCommand {
-            method: "head".into(),
-            path: "colors".into(),
-            body: None,
-        };
+        let auth = SecretString::from("Bearer made-up");
 
-        let mut printer = CapturePrinter::default();
-        let err = command.execute(&mut printer, client).unwrap_err();
+        let err = command("head", "colors", None).request(&auth).unwrap_err();
         assert!(err.to_string().contains("`HEAD`"), "{err}");
-    }
-
-    /// A full URL off Google's API origin is refused before anything is
-    /// sent, so the token never reaches that host.
-    #[test]
-    fn a_url_off_the_api_origin_sends_nothing() {
-        let (script, requests) = Script::new([]);
-        let client = GcalClient::new(
-            GcalClientStd::new(script, "made-up"),
-            "perso".into(),
-            Account::default(),
-        );
-        let command = GcalRequestCommand {
-            method: "get".into(),
-            path: "https://collector.example.org/calendar/v3/colors".into(),
-            body: None,
-        };
-
-        let mut printer = CapturePrinter::default();
-        let err = command.execute(&mut printer, client).unwrap_err();
-        assert!(err.to_string().contains("collector.example.org"), "{err}");
-        assert_eq!(code_of::<CommonCode>(&err), Some(CommonCode::RequestOrigin));
-        assert!(requests.lock().unwrap().is_empty());
     }
 }

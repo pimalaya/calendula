@@ -8,13 +8,13 @@ use clap::Parser;
 use pimalaya_cli::printer::Printer;
 
 use crate::{
-    capability::Capability,
+    client::Client,
     shared::{
         calendar::CalendarDiff,
-        client::CalendarClient,
         receipt::{Write, WriteReceipt},
     },
 };
+use io_pim::capability::PimCapability;
 
 /// Update a calendar's mutable properties.
 ///
@@ -50,16 +50,16 @@ pub struct CalendarUpdateCommand {
 }
 
 impl CalendarUpdateCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: &mut CalendarClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: &mut Client) -> Result<()> {
         let mut capabilities = Vec::new();
         if self.name.is_some() {
-            capabilities.push(Capability::CalendarUpdate);
+            capabilities.push(PimCapability::CalendarUpdate);
         }
         if self.description.is_some() {
-            capabilities.push(Capability::CalendarDescription);
+            capabilities.push(PimCapability::CalendarUpdateDescription);
         }
         if self.color.is_some() {
-            capabilities.push(Capability::CalendarColor);
+            capabilities.push(PimCapability::CalendarUpdateColor);
         }
         client.require(&capabilities)?;
 
@@ -89,7 +89,7 @@ impl CalendarUpdateCommand {
 mod tests {
     use clap::{CommandFactory, Parser, error::ErrorKind};
 
-    use super::CalendarUpdateCommand;
+    use crate::shared::calendar::update::CalendarUpdateCommand;
 
     fn parse(args: &[&str]) -> Result<Option<String>, ErrorKind> {
         CalendarUpdateCommand::try_parse_from([&["update"], args].concat())

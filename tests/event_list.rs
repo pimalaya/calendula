@@ -14,7 +14,7 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 
 /// Writes one event `id` to the calendar `dir`.
@@ -353,7 +353,7 @@ fn the_agenda_json_holds_its_events_and_its_errors() {
 
     let events = json["events"].as_array().unwrap();
     assert_eq!(events.len(), 3, "{json}");
-    let first = serde_json::json!({
+    let first = json!({
         "id": "a",
         "start": "2026-11-12T09:00:00Z",
         "label": "Standup",
@@ -450,4 +450,34 @@ fn a_window_pages_its_events_in_start_order() {
         page("2"),
         (vec!["Review".into(), String::new()], Value::Null)
     );
+}
+
+/// The day opening the first year, east of UTC, starts in the year before
+/// it: the bound is negative, and lists as any other.
+#[test]
+fn a_window_from_the_first_year_lists_east_of_utc() {
+    let home = account();
+    let config = home.path().join("config.toml");
+    let args = [
+        "event",
+        "list",
+        "--from",
+        "0000-01-01",
+        "--to",
+        "2026-11-13",
+    ];
+
+    let output = Command::new(env!("CARGO_BIN_EXE_calendula"))
+        .args(["-c", config.to_str().unwrap(), "--json"])
+        .args(args)
+        .env("TZ", "Europe/Paris")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let events = json["events"].as_array().unwrap().iter();
+    let ids = Vec::from_iter(events.map(|event| event["id"].as_str().unwrap()));
+    assert_eq!(ids, ["a", "b"], "{json}");
 }

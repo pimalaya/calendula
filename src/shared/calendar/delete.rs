@@ -8,12 +8,10 @@ use clap::Parser;
 use pimalaya_cli::printer::Printer;
 
 use crate::{
-    capability::Capability,
-    shared::{
-        client::CalendarClient,
-        receipt::{Write, WriteReceipt},
-    },
+    client::Client,
+    shared::receipt::{Write, WriteReceipt},
 };
+use io_pim::capability::PimCapability;
 
 /// Delete the given calendar and every item it contains.
 ///
@@ -34,8 +32,8 @@ pub struct CalendarDeleteCommand {
 }
 
 impl CalendarDeleteCommand {
-    pub fn execute(self, printer: &mut impl Printer, client: &mut CalendarClient) -> Result<()> {
-        client.require(&[Capability::CalendarDelete])?;
+    pub fn execute(self, printer: &mut impl Printer, client: &mut Client) -> Result<()> {
+        client.require(&[PimCapability::CalendarDelete])?;
 
         // NOTE: clap waives the required positional when the conflicting
         // flag is present, so exactly one of the two holds the id.
@@ -55,7 +53,7 @@ impl CalendarDeleteCommand {
 mod tests {
     use clap::{CommandFactory, Parser, error::ErrorKind};
 
-    use super::CalendarDeleteCommand;
+    use crate::shared::calendar::delete::CalendarDeleteCommand;
 
     fn parse(args: &[&str]) -> Result<Option<String>, ErrorKind> {
         CalendarDeleteCommand::try_parse_from([&["delete"], args].concat())

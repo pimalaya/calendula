@@ -15,13 +15,13 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{ExitStatus, Stdio},
+    process::{Command, ExitStatus, Stdio},
 };
 
 use anyhow::{Context, Error, Result, anyhow, bail};
 use log::{debug, info};
 use pimalaya_cli::{file::private_options, printer::Printer, prompt, shell::quote};
-use pimalaya_config::command::{self, CommandConfig};
+use pimalaya_config::command::CommandConfig;
 
 use crate::shared::{ical::check, uuid::uuid_v4};
 
@@ -118,19 +118,24 @@ impl IcalComposer {
 
     /// Spawns the composer on `path`, inheriting every stream.
     fn spawn(&self, path: &Path) -> Result<ExitStatus> {
-        let mut command = match &self.command {
+        let argv = match &self.command {
             // NOTE: a shell invoked as `sh -c <line> <path>` binds the path
             // to `$0` rather than passing it on, so a shell composer takes
             // it interpolated into the line instead.
             CommandConfig::Shell(line) => {
-                command::shell(&format!("{line} {}", quote(&path.to_string_lossy())))
+                let line = format!("{line} {}", quote(&path.to_string_lossy()));
+                CommandConfig::Shell(line).argv()
             }
-            CommandConfig::Argv { .. } => {
-                let mut command = self.command.to_command();
-                command.arg(path);
-                command
-            }
+            CommandConfig::Argv { .. } => self.command.argv(),
         };
+
+        let (program, args) = argv.split_first().context("Composer command is empty")?;
+        let mut command = Command::new(program);
+        command.args(args);
+
+        if let CommandConfig::Argv { .. } = &self.command {
+            command.arg(path);
+        }
 
         info!("spawning the composer on {path:?}");
 
@@ -205,7 +210,10 @@ fn write_draft(path: &Path, seed: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::write_draft;
+    use crate::shared::composer::write_draft;
+
+    #[cfg(unix)]
+    use std::fs;
 
     /// The draft is its owner's alone, and a path another user holds
     /// first, a file or a link to one, is refused rather than written
@@ -219,17 +227,17 @@ mod tests {
 
         let draft = dir.path().join("draft.ics");
         write_draft(&draft, b"BEGIN:VCALENDAR").unwrap();
-        let mode = std::fs::metadata(&draft).unwrap().permissions().mode();
+        let mode = fs::metadata(&draft).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
-        assert_eq!(std::fs::read(&draft).unwrap(), b"BEGIN:VCALENDAR");
+        assert_eq!(fs::read(&draft).unwrap(), b"BEGIN:VCALENDAR");
 
         let target = dir.path().join("target");
-        std::fs::write(&target, b"theirs").unwrap();
+        fs::write(&target, b"theirs").unwrap();
         let planted = dir.path().join("planted.ics");
         symlink(&target, &planted).unwrap();
 
         assert!(write_draft(&planted, b"mine").is_err());
         assert!(write_draft(&target, b"mine").is_err());
-        assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
+        assert_eq!(fs::read(&target).unwrap(), b"theirs");
     }
 }

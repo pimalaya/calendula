@@ -4,7 +4,10 @@
 
 use core::fmt;
 
-use io_msgraph::v1::rest::users::events::{MsgraphDateTimeTimeZone, MsgraphEvent};
+use io_msgraph::v1::{
+    page::MsgraphPage,
+    rest::users::events::{MsgraphDateTimeTimeZone, MsgraphEvent},
+};
 use pimalaya_cli::{
     fields::Fields,
     records::{Record, Records},
@@ -29,6 +32,16 @@ pub struct MsgraphEventsOutput {
     /// Graph's `@odata.nextLink` resuming the listing, `null` on its
     /// last page.
     pub next_page: Option<String>,
+}
+
+impl From<MsgraphPage<MsgraphEvent>> for MsgraphEventsOutput {
+    /// The page Graph answered, its `@odata.nextLink` as `nextPage`.
+    fn from(page: MsgraphPage<MsgraphEvent>) -> Self {
+        Self {
+            events: page.value,
+            next_page: page.next_link,
+        }
+    }
 }
 
 impl fmt::Display for MsgraphEventsOutput {
@@ -120,7 +133,7 @@ fn date_time(stamp: &MsgraphDateTimeTimeZone) -> String {
 mod tests {
     use io_msgraph::v1::rest::users::events::MsgraphEvent;
 
-    use super::MsgraphEventsOutput;
+    use crate::msgraph::events::render::MsgraphEventsOutput;
 
     /// An event prints the fields it holds, no empty one.
     #[test]

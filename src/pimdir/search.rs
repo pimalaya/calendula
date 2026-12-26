@@ -24,9 +24,13 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::{
-    error::{ItemError, page_token_invalid, partial_when},
+    account::context::Account,
+    error::{
+        code::page_token_invalid,
+        item::{ItemError, partial_when},
+    },
     pimdir::{
-        backend::PimdirBackend,
+        client::PimdirClient,
         index::{
             PimdirCalendarCoverage, PimdirCalendarHit, PimdirCalendarPage, parse_query,
             search_clock,
@@ -102,19 +106,18 @@ pub struct PimdirSearchCommand {
 }
 
 impl PimdirSearchCommand {
-    pub fn execute(self, printer: &mut impl Printer, backend: PimdirBackend) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: PimdirClient) -> Result<()> {
         let words = self.query.join(" ");
         let query = parse_query(&self.query, printer.is_json())?;
         let calendar = self.calendar.as_deref();
-        let limit = page_limit(&backend, self.page_size);
+        let limit = page_limit(client.account, self.page_size);
         let token = self.page_token.token.as_deref();
 
-        let (answer, page) = search_page(
-            &backend, query, calendar, self.sort, limit, self.page, token,
-        )?;
+        let (answer, page) =
+            search_page(client, query, calendar, self.sort, limit, self.page, token)?;
         let next_page = answer.next.as_ref().map(PimdirSearchCursor::token);
 
-        let mut listing = Listing::new(&backend.name, Some("pimdir"));
+        let mut listing = Listing::new(client.name, Some("pimdir"));
         listing.head("Calendar", calendar.unwrap_or("all"));
         listing.head("Query", &words);
         let held = match page {
@@ -146,8 +149,8 @@ impl PimdirSearchCommand {
 
 /// The number of hits a page holds: `page_size`, else the account's `event
 /// list` one, zero meaning every hit.
-pub fn page_limit(backend: &PimdirBackend, page_size: Option<u32>) -> u32 {
-    match page_size.unwrap_or(backend.account.events_list_page_size()) {
+pub fn page_limit(account: &Account, page_size: Option<u32>) -> u32 {
+    match page_size.unwrap_or(account.events_list_page_size()) {
         0 => u32::MAX,
         size => size,
     }
@@ -159,7 +162,7 @@ pub fn page_limit(backend: &PimdirBackend, page_size: Option<u32>) -> u32 {
 /// through the cursor of each page before it, a page past the end holding
 /// no hit. Answers the page number too, `None` for a page a token reached.
 pub fn search_page(
-    backend: &PimdirBackend,
+    client: PimdirClient,
     query: PimdirQuery,
     calendar: Option<&str>,
     sort: PimdirSearchSortArg,
@@ -168,7 +171,7 @@ pub fn search_page(
     token: Option<&str>,
 ) -> Result<(PimdirCalendarPage, Option<u32>)> {
     if let Some(calendar) = calendar {
-        backend.known_collection(calendar)?;
+        client.known_collection(calendar)?;
     }
 
     let mut options = PimdirSearchOptions {
@@ -177,7 +180,6 @@ pub fn search_page(
         after: None,
         clock: search_clock(),
     };
-    let mut past_end = None;
 
     let page = match token {
         Some(token) => {
@@ -186,36 +188,11 @@ pub fn search_page(
             options.after = Some(cursor);
             None
         }
-        None => {
-            let page = page.unwrap_or(1).max(1);
-
-            for _ in 1..page {
-                let skipped = backend
-                    .client
-                    .search_items(query.clone(), calendar, &options)?;
-
-                match skipped.next.clone() {
-                    Some(next) => options.after = Some(next),
-                    None => {
-                        past_end = Some(skipped);
-                        break;
-                    }
-                }
-            }
-
-            Some(page)
-        }
+        None => Some(page.unwrap_or(1).max(1)),
     };
 
-    let answer = match past_end {
-        Some(mut last) => {
-            last.hits.clear();
-            last.errors.clear();
-            last.next = None;
-            last
-        }
-        None => backend.client.search_items(query, calendar, &options)?,
-    };
+    let skip = page.unwrap_or(1) as usize - 1;
+    let answer = client.search_items(query, calendar, &options, skip)?;
 
     Ok((answer, page))
 }
@@ -312,7 +289,7 @@ mod tests {
     use pimalaya_cli::listing::{Listing, ListingPage};
 
     use crate::{
-        error::{ErrorCode, ItemError},
+        error::{code::ErrorCode, item::ItemError},
         pimdir::{
             index::{
                 PimdirCalendarCoverage, PimdirCalendarHit, PimdirCalendarMatched,

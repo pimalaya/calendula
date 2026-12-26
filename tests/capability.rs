@@ -15,6 +15,8 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+use tempfile::TempDir;
+
 #[cfg(any(
     feature = "vdir",
     feature = "caldav",
@@ -23,7 +25,9 @@ use std::{
     feature = "msgraph"
 ))]
 use serde_json::Value;
-use tempfile::TempDir;
+
+#[cfg(all(feature = "vdir", feature = "pimdir"))]
+use serde_json::json;
 
 /// Writes the default account `test`, made of `lines`, and returns the
 /// path of its configuration.
@@ -319,14 +323,14 @@ calendar.update.description  vdir  full  -
 calendar.update.color        vdir  full  -
 event.list                   vdir  full  -
 event.read                   vdir  full  -
-event.search                 vdir  none  the query language is answered by a pimdir store's search index; `event read --uid` reads an event by its UID
+event.search                 vdir  none  a pimdir store's search index answers it
 event.add                    vdir  full  -
 event.update                 vdir  full  -
 event.delete                 vdir  full  -
-event.update.if-match        vdir  none  the backend exposes no version to compare, so `--if-match` is refused
-event.delete.if-match        vdir  none  the backend exposes no version to compare, so `--if-match` is refused
-event.add.online-meeting     vdir  none  `--online-meeting` needs the pimdir backend, whose sync engine creates the meeting
-event.update.send-updates    vdir  none  a vdir store notifies nobody; `--send-updates` needs the gcal backend
+event.update.if-match        vdir  none  the backend exposes no version to compare
+event.delete.if-match        vdir  none  the backend exposes no version to compare
+event.add.online-meeting     vdir  none  the sync engine of a pimdir store creates it
+event.update.send-updates    vdir  none  it notifies nobody, the gcal backend does
 ";
     assert_eq!(stdout, expected);
 }
@@ -361,12 +365,12 @@ fn account_capability_names_the_backend_each_capability_resolves_to() {
     assert_eq!(capabilities.len(), 17, "{json}");
 
     for row in capabilities {
-        assert_eq!(row["backend"], "vdir", "{row}");
+        assert_eq!(row["backends"], json!(["vdir"]), "{row}");
     }
 
-    let full = serde_json::json!({
+    let full = json!({
         "name": "calendar.list",
-        "backend": "vdir",
+        "backends": ["vdir"],
         "level": "full",
         "detail": null,
     });
@@ -380,7 +384,7 @@ fn account_capability_names_the_backend_each_capability_resolves_to() {
     let capabilities = json["capabilities"].as_array().unwrap();
 
     for row in capabilities {
-        assert_eq!(row["backend"], "pimdir", "{row}");
+        assert_eq!(row["backends"], json!(["pimdir"]), "{row}");
     }
 
     let create = &capabilities[1];
@@ -392,7 +396,7 @@ fn account_capability_names_the_backend_each_capability_resolves_to() {
 }
 
 /// A `--backend` the account configures none of resolves no backend:
-/// every row reads `none`, its backend `null`, and the command succeeds.
+/// every row reads `none`, its backends empty, and the command succeeds.
 #[cfg(all(feature = "vdir", feature = "pimdir"))]
 #[test]
 fn a_backend_the_account_lacks_resolves_none() {
@@ -409,7 +413,7 @@ fn a_backend_the_account_lacks_resolves_none() {
     let json: Value = serde_json::from_slice(&out.stdout).unwrap();
 
     for row in json["capabilities"].as_array().unwrap() {
-        assert_eq!(row["backend"], Value::Null, "{row}");
+        assert_eq!(row["backends"], json!([]), "{row}");
         assert_eq!(row["level"], "none", "{row}");
         assert!(row["detail"].is_string(), "{row}");
     }
@@ -422,7 +426,8 @@ fn a_backend_the_account_lacks_resolves_none() {
     );
 }
 
-/// The footer is generated from the tables, the same in every build.
+/// The footer is generated from the tables, naming the backends the build
+/// carries.
 #[test]
 fn the_help_names_what_each_backend_serves() {
     let dir = TempDir::new().unwrap();
@@ -432,16 +437,42 @@ fn the_help_names_what_each_backend_serves() {
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(out.status.success(), "{stdout}");
 
-    let footer = "\
-Backends:
+    let backends = [
+        ("vdir", cfg!(feature = "vdir")),
+        ("pimdir", cfg!(feature = "pimdir")),
+        ("caldav", cfg!(feature = "caldav")),
+        ("jmap", cfg!(feature = "jmap")),
+        ("gcal", cfg!(feature = "gcal")),
+        ("msgraph", cfg!(feature = "msgraph")),
+    ];
+    let footer = stdout.split("Backends:\n").nth(1).unwrap_or_default();
+    let levels = footer
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("event.delete: "))
+        .unwrap_or_default();
+    for (backend, built) in backends {
+        assert_eq!(levels.contains(backend), built, "{backend}: {stdout}");
+    }
+
+    #[cfg(all(
+        feature = "vdir",
+        feature = "pimdir",
+        feature = "caldav",
+        feature = "jmap",
+        feature = "gcal",
+        feature = "msgraph"
+    ))]
+    {
+        let expected = "\
   event.delete: full on vdir, caldav, jmap, gcal, msgraph; partial on pimdir
-    pimdir: queued for the next sync, and refused when a source of the store does not support it
+    pimdir: queued to sync, refused now if a source lacks it
   event.delete.if-match: none on vdir; full on pimdir, caldav, gcal; partial on jmap, msgraph
-    vdir: the backend exposes no version to compare, so `--if-match` is refused
-    jmap: compared with the hash of the event read just before the write, so a write landing in between is not caught
-    msgraph: compared with the event's `changeKey` read just before the write, so a write landing in between is not caught
+    vdir: the backend exposes no version to compare
+    jmap: compared before the write, not by the server
+    msgraph: checked by a read, a write in between not caught
 ";
-    assert!(stdout.contains(footer), "{stdout}");
+        assert!(footer.trim_start().starts_with(expected), "{stdout}");
+    }
 
     let out = run(&config, &["event", "build", "--help"]);
     let stdout = String::from_utf8(out.stdout).unwrap();

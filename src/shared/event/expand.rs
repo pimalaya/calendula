@@ -48,7 +48,8 @@ use crate::shared::{
 };
 
 /// How many instances a walk visits at most, whatever its window: a
-/// `SECONDLY` rule from 1970 must not stall a listing.
+/// `SECONDLY` rule from 1970 must not stall a listing, nor one bounded by
+/// `COUNT`, walked from its start since it cannot jump to the window.
 const MAX_STEPS: usize = 200_000;
 
 /// How far past a window's end an instance identity may sit and still
@@ -93,28 +94,6 @@ fn projected<'a>(item: &CalendarItem, ical: &'a Ical<'a>, context: &Context<'a>)
             context.event(&item.id, vevent, times, recurrence_id, is_recurring(vevent))
         })
         .collect()
-}
-
-/// Whether an item falls inside `range`, and the occurrences it holds
-/// there, from one parse of its bytes: [`occurrences`]'s, the item
-/// falling inside when one of its VEVENTs starts there, as [`project`]
-/// spells the start, or when it holds an occurrence there.
-#[cfg(feature = "pimdir")]
-pub fn windowed(
-    item: &CalendarItem,
-    range: &CalendarTimeRange,
-) -> Result<(bool, Vec<Event>), IcalParseError> {
-    let cst = IcalCst::parse(&item.contents)?;
-    let ical = cst.decode();
-    let context = Context::new(&ical);
-
-    let events = expanded(item, &ical, &context, Some(range));
-    let inside = !events.is_empty()
-        || projected(item, &ical, &context)
-            .iter()
-            .any(|event| range.contains(&event.wire_start));
-
-    Ok((inside, events))
 }
 
 /// The calendar's `METHOD` uppercased (RFC 5546: `REQUEST`, `CANCEL`,
@@ -576,20 +555,26 @@ impl<'a> Context<'a> {
             Some(zone) => set.expand_in_zone(zone),
             None => set.expand(),
         };
-        if let Some(floor) = floor {
-            let length = match span {
-                Span::Days(days) => days * 86_400,
-                Span::Civil(seconds) | Span::Exact(seconds) => seconds,
-            };
-            walk.skip_to(IcalRecurDateTime::from_seconds(
-                floor.seconds() - length.max(0),
-            ));
+        let length = match span {
+            Span::Days(days) => days * 86_400,
+            Span::Civil(seconds) | Span::Exact(seconds) => seconds,
+        };
+        let floor =
+            floor.map(|floor| IcalRecurDateTime::from_seconds(floor.seconds() - length.max(0)));
+
+        let mut rules = set.rules.iter().chain(&set.exrules);
+        let jumps = rules.all(|rule| rule.count.is_none());
+        if let Some(floor) = floor.filter(|_| jumps) {
+            walk.skip_to(floor);
         }
 
         let mut seen = BTreeSet::new();
         for occurrence in walk.take(MAX_STEPS) {
             if bound.is_some_and(|bound| occurrence.id > bound) {
                 break;
+            }
+            if floor.is_some_and(|floor| occurrence.id < floor) {
+                continue;
             }
             seen.insert(occurrence.id);
 
@@ -1090,9 +1075,11 @@ fn alarm(component: &IcalComponent<'_>) -> Option<EventAlarm> {
 
 #[cfg(test)]
 mod tests {
+    use chrono::NaiveDate;
+    use jiff::tz::TimeZone;
     use serde_json::{Value, json};
 
-    use super::*;
+    use crate::shared::event::expand::*;
 
     /// An item of one calendar holding `events`, `zones` before them.
     fn item(zones: &str, events: &str) -> CalendarItem {
@@ -1105,7 +1092,6 @@ mod tests {
             )
             .into_bytes(),
             stand_in: None,
-            windowed: None,
         }
     }
 
@@ -1120,10 +1106,16 @@ mod tests {
         out
     }
 
+    /// The occurrences of the events of `item` overlapping `range`, its
+    /// bytes parsing.
+    fn overlapping(item: &CalendarItem, range: Option<&CalendarTimeRange>) -> Vec<Event> {
+        Event::try_occurrences(item, range).unwrap()
+    }
+
     /// A day window, both bounds inclusive.
     fn days(from: &str, to: &str) -> CalendarTimeRange {
-        let day = |day: &str| chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").unwrap();
-        CalendarTimeRange::from_days_in(Some(day(from)), Some(day(to)), &jiff::tz::TimeZone::UTC)
+        let day = |day: &str| NaiveDate::parse_from_str(day, "%Y-%m-%d").unwrap();
+        CalendarTimeRange::from_days_in(Some(day(from)), Some(day(to)), &TimeZone::UTC)
             .unwrap()
             .unwrap()
     }
@@ -1155,7 +1147,7 @@ mod tests {
             ]),
         );
 
-        let events = Event::occurrences(&item, Some(&days("2026-10-01", "2026-10-31")));
+        let events = overlapping(&item, Some(&days("2026-10-01", "2026-10-31")));
 
         assert_eq!(
             starts(&events),
@@ -1195,7 +1187,7 @@ mod tests {
             ]),
         );
 
-        let events = Event::occurrences(&item, Some(&days("2026-06-01", "2026-06-30")));
+        let events = overlapping(&item, Some(&days("2026-06-01", "2026-06-30")));
 
         assert_eq!(
             starts(&events),
@@ -1223,7 +1215,7 @@ mod tests {
             ]),
         );
 
-        let events = Event::occurrences(&item, Some(&days("2026-10-05", "2026-10-11")));
+        let events = overlapping(&item, Some(&days("2026-10-05", "2026-10-11")));
 
         assert_eq!(starts(&events), ["2026-10-05T09:00:00Z"]);
     }
@@ -1242,10 +1234,33 @@ mod tests {
             ]),
         );
 
-        let events = Event::occurrences(&item, Some(&days("2026-06-01", "2026-06-01")));
+        let events = overlapping(&item, Some(&days("2026-06-01", "2026-06-01")));
 
         assert_eq!(events.len(), 24 * 60);
         assert_eq!(events[0].start.as_deref(), Some("2026-06-01T00:00:00Z"));
+    }
+
+    /// A `COUNT` is walked from the series' start: one past the step cap
+    /// lists nothing rather than holding the listing.
+    #[test]
+    fn a_series_counting_past_the_step_cap_holds_no_listing() {
+        let ticks = |rule: &str| {
+            let props = [
+                "UID:tick@example.org",
+                "DTSTART:20260101T000000Z",
+                "DURATION:PT1S",
+                rule,
+            ];
+            overlapping(
+                &item("", &vevent(&props)),
+                Some(&days("2026-06-01", "2026-06-01")),
+            )
+        };
+
+        assert!(ticks("RRULE:FREQ=SECONDLY;COUNT=4000000000").is_empty());
+
+        let events = ticks("RRULE:FREQ=DAILY;COUNT=200");
+        assert_eq!(starts(&events), ["2026-06-01T00:00:00Z"]);
     }
 
     #[test]
@@ -1260,10 +1275,10 @@ mod tests {
         );
 
         assert_eq!(
-            Event::occurrences(&item, Some(&days("2026-10-05", "2026-10-05"))).len(),
+            overlapping(&item, Some(&days("2026-10-05", "2026-10-05"))).len(),
             1
         );
-        assert!(Event::occurrences(&item, Some(&days("2026-10-06", "2026-10-06"))).is_empty());
+        assert!(overlapping(&item, Some(&days("2026-10-06", "2026-10-06"))).is_empty());
     }
 
     #[test]
@@ -1287,7 +1302,7 @@ mod tests {
         .concat();
         let item = item("", &events);
 
-        let events = Event::occurrences(&item, Some(&days("2026-10-01", "2026-10-31")));
+        let events = overlapping(&item, Some(&days("2026-10-01", "2026-10-31")));
 
         assert_eq!(events.len(), 3);
         assert_eq!(events[1].summary.as_deref(), Some("Sync (moved)"));
@@ -1323,7 +1338,7 @@ mod tests {
         );
         let item = item("", &events);
 
-        let events = Event::occurrences(&item, Some(&days("2026-06-01", "2026-06-30")));
+        let events = overlapping(&item, Some(&days("2026-06-01", "2026-06-30")));
 
         assert_eq!(
             starts(&events),
@@ -1344,7 +1359,7 @@ mod tests {
             ]),
         );
 
-        let events = Event::occurrences(&item, Some(&days("2026-06-01", "2026-06-30")));
+        let events = overlapping(&item, Some(&days("2026-06-01", "2026-06-30")));
 
         assert_eq!(
             starts(&events),
@@ -1377,8 +1392,7 @@ mod tests {
         ]
         .concat();
 
-        let events =
-            Event::occurrences(&item("", &events), Some(&days("2026-10-05", "2026-10-10")));
+        let events = overlapping(&item("", &events), Some(&days("2026-10-05", "2026-10-10")));
 
         assert_eq!(ids(&events), ["20270301T090000Z"]);
         assert_eq!(starts(&events), ["2026-10-07T09:00:00Z"]);
@@ -1396,7 +1410,7 @@ mod tests {
             ]),
         );
 
-        let events = Event::occurrences(&item, Some(&days("2026-03-10", "2026-03-10")));
+        let events = overlapping(&item, Some(&days("2026-03-10", "2026-03-10")));
 
         assert_eq!(events.len(), 1);
         assert!(events[0].all_day);
@@ -1404,7 +1418,7 @@ mod tests {
         assert_eq!(events[0].end.as_deref(), Some("2026-03-11"));
         assert_eq!(events[0].recurrence_id.as_deref(), Some("20260310"));
         assert_eq!(events[0].time_zone, None);
-        assert!(Event::occurrences(&item, Some(&days("2026-03-11", "2026-03-11"))).is_empty());
+        assert!(overlapping(&item, Some(&days("2026-03-11", "2026-03-11"))).is_empty());
     }
 
     #[test]
@@ -1419,7 +1433,7 @@ mod tests {
             ]),
         );
 
-        let events = Event::occurrences(&item, Some(&days("2026-10-01", "2026-11-30")));
+        let events = overlapping(&item, Some(&days("2026-10-01", "2026-11-30")));
 
         assert_eq!(
             starts(&events),
@@ -1444,7 +1458,7 @@ mod tests {
             ]),
         );
 
-        let events = Event::occurrences(&item, Some(&days("2026-10-01", "2026-11-30")));
+        let events = overlapping(&item, Some(&days("2026-10-01", "2026-11-30")));
 
         // NOTE: 08:00 UTC is 09:00 on Oct 26, past the change to +01:00,
         // so the bound keeps that instance.
@@ -1484,7 +1498,7 @@ mod tests {
             ]),
         );
 
-        let events = Event::occurrences(&item, Some(&days("2026-10-01", "2026-11-30")));
+        let events = overlapping(&item, Some(&days("2026-10-01", "2026-11-30")));
 
         assert_eq!(
             starts(&events),
@@ -1508,7 +1522,7 @@ mod tests {
             ]),
         );
 
-        let events = Event::occurrences(&item, Some(&days("2026-10-06", "2026-10-06")));
+        let events = overlapping(&item, Some(&days("2026-10-06", "2026-10-06")));
 
         assert_eq!(ids(&events), ["20261006T090000Z"]);
         assert!(events[0].recurring);

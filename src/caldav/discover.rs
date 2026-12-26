@@ -7,6 +7,7 @@ use std::fmt;
 
 use anyhow::Result;
 use clap::Parser;
+use io_webdav::client::WebdavRun;
 use pimalaya_cli::{fields::Fields, printer::Printer, sanitize};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -26,13 +27,18 @@ use crate::caldav::client::CaldavClient;
 pub struct CaldavDiscoverCommand;
 
 impl CaldavDiscoverCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: CaldavClient) -> Result<()> {
-        let server = client.base_url.to_string();
+    pub fn execute(self, printer: &mut impl Printer, client: CaldavClient) -> Result<()> {
+        let server = client.session.base_url.to_string();
         let principal = client
-            .current_user_principal()
+            .app
+            .webdav_current_user_principal(client.session)
             .ok()
             .map(|url| url.to_string());
-        let calendar_home_set = client.calendar_home_set().ok().map(|url| url.to_string());
+        let calendar_home_set = client
+            .app
+            .caldav_calendar_home_set(client.session)
+            .ok()
+            .map(|url| url.to_string());
 
         printer.out(CaldavDiscoverOutput {
             server,

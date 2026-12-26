@@ -11,7 +11,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::pimdir::{
-    backend::PimdirBackend,
+    client::PimdirClient,
     index::{PimdirCalendarCoverage, PimdirCalendarZones, parse_query, search_clock},
 };
 
@@ -38,15 +38,13 @@ pub struct PimdirCountCommand {
 }
 
 impl PimdirCountCommand {
-    pub fn execute(self, printer: &mut impl Printer, backend: PimdirBackend) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: PimdirClient) -> Result<()> {
         let query = parse_query(&self.query, printer.is_json())?;
         if let Some(calendar) = &self.calendar {
-            backend.known_collection(calendar)?;
+            client.known_collection(calendar)?;
         }
 
-        let count = backend
-            .client
-            .count_items(query, self.calendar.as_deref(), &search_clock())?;
+        let count = client.count_items(query, self.calendar.as_deref(), &search_clock())?;
 
         printer.out(PimdirCountOutput {
             count: count.count,

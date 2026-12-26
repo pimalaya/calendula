@@ -16,6 +16,9 @@ use std::{
 use serde_json::Value;
 use tempfile::TempDir;
 
+#[cfg(not(feature = "gcal"))]
+use serde_json::json;
+
 /// Writes `toml` as the configuration of a fresh directory.
 fn config(toml: &str) -> (TempDir, PathBuf) {
     let dir = TempDir::new().unwrap();
@@ -46,6 +49,30 @@ fn json(out: &Output, status: i32) -> Value {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(status), "{stdout} {stderr}");
     serde_json::from_slice(&out.stdout).unwrap_or_else(|err| panic!("{err}: {stdout}"))
+}
+
+/// The report of a `--json` `account check` run, failing unless it exited
+/// with `code` after one `backend-checked` event a backend.
+#[cfg(not(feature = "gcal"))]
+fn check_report(out: &Output, code: i32) -> Value {
+    assert_eq!(
+        out.status.code(),
+        Some(code),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines = serde_json::Deserializer::from_slice(&out.stdout).into_iter();
+    let mut lines: Vec<Value> = lines.map(Result::unwrap).collect();
+    let report = lines.pop().unwrap();
+
+    let backends = report["accounts"][0]["backends"].as_array().unwrap();
+    assert_eq!(lines.len(), backends.len(), "{lines:?}");
+    for (event, backend) in lines.iter().zip(backends) {
+        assert_eq!(event["event"], "backend-checked", "{event}");
+        assert_eq!(event["backend"], backend["backend"], "{event}");
+        assert_eq!(event["code"], backend["code"], "{event}");
+    }
+    report
 }
 
 /// The failure object of a `--json` run, failing unless it exited 1 with
@@ -118,7 +145,7 @@ fn a_backend_left_out_fails_coded_backend_not_built() {
     assert!(!message.contains("--backend"), "{message}");
 
     let out = run(&path, &["--json", "account", "check"]);
-    let report = json(&out, 3);
+    let report = check_report(&out, 3);
     let check = &report["accounts"][0]["backends"][0];
     assert_eq!(check["backend"], "gcal", "{report}");
     assert_eq!(check["code"], "backend-not-built", "{report}");
@@ -153,8 +180,8 @@ fn the_account_commands_meet_a_backend_left_out() {
 
     let list = json(&run(&path, &["--json", "account", "list"]), 0);
     let account = &list["accounts"][0];
-    assert_eq!(account["backends"], serde_json::json!([]), "{list}");
-    assert_eq!(account["notBuilt"], serde_json::json!(["gcal"]), "{list}");
+    assert_eq!(account["backends"], json!([]), "{list}");
+    assert_eq!(account["notBuilt"], json!(["gcal"]), "{list}");
 
     let out = run(&path, &["account", "list"]);
     let text = String::from_utf8_lossy(&out.stdout);

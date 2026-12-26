@@ -1,50 +1,88 @@
-//! # Backend
+//! # Backend selector
 //!
-//! The `--backend` selector, naming which backend the cross-protocol
-//! commands target and how `auto` resolves.
+//! The value of the global `--backend` flag, naming which backend the
+//! unified commands run against.
+//!
+//! `Auto` takes the first backend the account configures, in calendula's
+//! priority order; a named value pins that one and bails when the account
+//! declares no matching block. Protocol-specific commands ignore the flag,
+//! since their backend is their name.
+//!
+//! A backend the build leaves out still names its configuration block,
+//! which loads unread so one file serves every build: a command reaching
+//! it fails coded `backend-not-built`, naming the cargo feature.
 
-use std::{fmt, str::FromStr};
+use std::{fmt, iter, str::FromStr};
 
-use anyhow::{Error, bail};
+use anyhow::{Error, Result, anyhow, bail};
 use clap::{
     Parser,
     builder::{PossibleValue, PossibleValuesParser, TypedValueParser},
 };
+use pimalaya_cli::error::CodedError;
 
-/// Every backend calendula knows, as `--backend` and its cargo feature
-/// spell it, in the order `auto` tries them.
-pub const ALL: [&str; 6] = ["vdir", "pimdir", "caldav", "jmap", "gcal", "msgraph"];
+use crate::{config::AccountConfig, error::code::ErrorCode};
 
-/// Why nothing reaches `backend`, one of [`ALL`] this build leaves out.
-pub fn not_built(backend: &str) -> String {
-    format!("This build leaves out the `{backend}` backend, rebuild with `--features {backend}`")
-}
+/// Every backend an account may configure, in the order `auto` tries
+/// them. Each one's cargo feature is its name.
+pub const NAMES: [&str; 6] = ["vdir", "pimdir", "caldav", "jmap", "gcal", "msgraph"];
 
-/// The parser of `--backend`: `auto` and every backend calendula knows,
-/// built in or not, each with its help, so the help lists them and a
-/// value none is spelled is refused listing them, as Himalaya's is. A
-/// backend this build leaves out is refused naming its cargo feature.
+/// What each backend of [`NAMES`] speaks, as the help names it.
+const PROTOCOLS: [&str; 6] = [
+    "vdir",
+    "pimdir",
+    "CalDAV",
+    "JMAP",
+    "Google Calendar",
+    "Microsoft Graph",
+];
+
+/// The parser of `--backend`: `auto` then every backend calendula knows,
+/// built or not, each with its help, so the help lists them and a value
+/// none is spelled is refused listing them, as Himalaya's is; one the
+/// build leaves out then fails naming its feature.
 pub fn parser() -> impl TypedValueParser<Value = Backend> {
     let auto = PossibleValue::new("auto")
         .help("Take the first backend the account configures, in this order");
-
-    let values = ALL.map(|name| {
-        let label = match name {
-            "caldav" => "CalDAV",
-            "jmap" => "JMAP",
-            "gcal" => "Google Calendar",
-            "msgraph" => "Microsoft Graph",
-            name => name,
-        };
-
-        PossibleValue::new(name).help(format!("Pin the command to the account's {label} backend"))
+    let pinned = NAMES.into_iter().zip(PROTOCOLS).map(|(name, protocol)| {
+        let help = format!("Pin the command to the account's {protocol} backend");
+        PossibleValue::new(name).help(help)
     });
 
-    PossibleValuesParser::new([auto].into_iter().chain(values))
-        .try_map(|backend| Backend::from_str(&backend))
+    let values = iter::once(auto).chain(pinned);
+    PossibleValuesParser::new(values).try_map(|name| name.parse::<Backend>())
 }
 
-/// Selects which backend a cross-protocol command targets.
+/// The failure of a command reaching the backend `name`, which this build
+/// leaves out.
+pub fn not_built(name: &str) -> Error {
+    let message =
+        format!("This build leaves out the `{name}` backend, rebuild with `--features {name}`");
+    CodedError::new(ErrorCode::BackendNotBuilt, message).into()
+}
+
+/// The failure of a command `auto` leads to the backend `name`, which this
+/// build leaves out: under `backend-not-built`, naming the cargo feature
+/// and the first of the `built` backends of the account.
+pub fn unbuilt(name: &str, built: &[&str]) -> Error {
+    let mut message = not_built(name).to_string();
+
+    if let Some(other) = built.first() {
+        message.push_str(&format!(
+            "; this account's {other} backend is built (`--backend {other}`)"
+        ));
+    }
+
+    CodedError::new(ErrorCode::BackendNotBuilt, message).into()
+}
+
+/// The failure of a command over an account configuring no backend
+/// `backend` allows.
+pub fn unmatched(backend: Backend) -> Error {
+    anyhow!("No backend matching `{backend}` is configured for this account")
+}
+
+/// The backend a unified command targets.
 ///
 /// [`Auto`](Self::Auto) takes the first configured backend of calendula's
 /// priority order (vdir, pimdir, CalDAV, JMAP, gcal, msgraph): a local store
@@ -56,153 +94,130 @@ pub enum Backend {
     /// The first configured backend, in calendula's priority order.
     #[default]
     Auto,
-    /// CalDAV only.
+    /// CalDAV, over io-webdav.
     #[cfg(feature = "caldav")]
     Caldav,
-    /// The Google Calendar API only.
+    /// The Google Calendar API, over io-gcal.
     #[cfg(feature = "gcal")]
     Gcal,
-    /// JMAP for Calendars only.
+    /// JMAP for Calendars, over io-jmap.
     #[cfg(feature = "jmap")]
     Jmap,
-    /// The Microsoft Graph API only.
+    /// The Microsoft Graph API, over io-msgraph.
     #[cfg(feature = "msgraph")]
     Msgraph,
-    /// The local pimdir store only.
+    /// A local pimdir store, over io-pimdir.
     #[cfg(feature = "pimdir")]
     Pimdir,
-    /// The local vdir home only.
+    /// A local vdir home, over io-vdir.
     #[cfg(feature = "vdir")]
     Vdir,
 }
 
 impl Backend {
-    /// Whether the CalDAV arm of a unified command may run.
-    #[cfg(feature = "caldav")]
-    pub fn allows_caldav(self) -> bool {
-        matches!(self, Self::Auto | Self::Caldav)
+    /// The backends this build carries, in the order of [`NAMES`].
+    pub const COMPILED: &[Self] = &[
+        #[cfg(feature = "vdir")]
+        Self::Vdir,
+        #[cfg(feature = "pimdir")]
+        Self::Pimdir,
+        #[cfg(feature = "caldav")]
+        Self::Caldav,
+        #[cfg(feature = "jmap")]
+        Self::Jmap,
+        #[cfg(feature = "gcal")]
+        Self::Gcal,
+        #[cfg(feature = "msgraph")]
+        Self::Msgraph,
+    ];
+
+    /// The name of the backend, its value of `--backend` and its cargo
+    /// feature.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            #[cfg(feature = "caldav")]
+            Self::Caldav => "caldav",
+            #[cfg(feature = "gcal")]
+            Self::Gcal => "gcal",
+            #[cfg(feature = "jmap")]
+            Self::Jmap => "jmap",
+            #[cfg(feature = "msgraph")]
+            Self::Msgraph => "msgraph",
+            #[cfg(feature = "pimdir")]
+            Self::Pimdir => "pimdir",
+            #[cfg(feature = "vdir")]
+            Self::Vdir => "vdir",
+        }
     }
 
-    /// Whether the JMAP arm of a unified command may run.
-    #[cfg(feature = "jmap")]
-    pub fn allows_jmap(self) -> bool {
-        matches!(self, Self::Auto | Self::Jmap)
+    /// Whether the flag lets a command reach `backend`.
+    pub fn allows(self, backend: Self) -> bool {
+        self == Self::Auto || self == backend
     }
 
-    /// Whether the gcal arm of a unified command may run.
-    #[cfg(feature = "gcal")]
-    pub fn allows_gcal(self) -> bool {
-        matches!(self, Self::Auto | Self::Gcal)
-    }
+    /// The backend the unified commands run on: the first one `config`
+    /// declares that the flag allows, `None` without any.
+    ///
+    /// Fails coded `backend-not-built` when, under `auto`, that first one
+    /// is left out of the build: a configuration reaches the same backend
+    /// in every build, or fails saying why.
+    pub fn resolve(self, config: &AccountConfig) -> Result<Option<Self>> {
+        for (name, _) in config.blocks() {
+            match name.parse::<Self>() {
+                Ok(found) if self.allows(found) => return Ok(Some(found)),
+                Err(_) if self == Self::Auto => return Err(unbuilt(name, &config.backends())),
+                _ => continue,
+            }
+        }
 
-    /// Whether the msgraph arm of a unified command may run.
-    #[cfg(feature = "msgraph")]
-    pub fn allows_msgraph(self) -> bool {
-        matches!(self, Self::Auto | Self::Msgraph)
-    }
-
-    /// Whether the pimdir arm of a unified command may run.
-    #[cfg(feature = "pimdir")]
-    pub fn allows_pimdir(self) -> bool {
-        matches!(self, Self::Auto | Self::Pimdir)
-    }
-
-    /// Whether the vdir arm of a unified command may run.
-    #[cfg(feature = "vdir")]
-    pub fn allows_vdir(self) -> bool {
-        matches!(self, Self::Auto | Self::Vdir)
+        Ok(None)
     }
 }
 
 impl FromStr for Backend {
     type Err = Error;
 
-    fn from_str(backend: &str) -> Result<Self, Self::Err> {
-        match backend {
-            "auto" => Ok(Self::Auto),
-            #[cfg(feature = "caldav")]
-            "caldav" => Ok(Self::Caldav),
-            #[cfg(feature = "gcal")]
-            "gcal" => Ok(Self::Gcal),
-            #[cfg(feature = "jmap")]
-            "jmap" => Ok(Self::Jmap),
-            #[cfg(feature = "msgraph")]
-            "msgraph" => Ok(Self::Msgraph),
-            #[cfg(feature = "pimdir")]
-            "pimdir" => Ok(Self::Pimdir),
-            #[cfg(feature = "vdir")]
-            "vdir" => Ok(Self::Vdir),
-            backend if ALL.contains(&backend) => bail!(not_built(backend)),
-            backend => bail!("Invalid backend `{backend}`"),
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        if name == Self::Auto.name() {
+            return Ok(Self::Auto);
+        }
+
+        let mut compiled = Self::COMPILED.iter().copied();
+        match compiled.find(|backend| backend.name() == name) {
+            Some(backend) => Ok(backend),
+            None if NAMES.contains(&name) => Err(not_built(name)),
+            None => bail!("Invalid backend `{name}`"),
         }
     }
 }
 
 impl fmt::Display for Backend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Auto => write!(f, "auto"),
-            #[cfg(feature = "caldav")]
-            Self::Caldav => write!(f, "caldav"),
-            #[cfg(feature = "gcal")]
-            Self::Gcal => write!(f, "gcal"),
-            #[cfg(feature = "jmap")]
-            Self::Jmap => write!(f, "jmap"),
-            #[cfg(feature = "msgraph")]
-            Self::Msgraph => write!(f, "msgraph"),
-            #[cfg(feature = "pimdir")]
-            Self::Pimdir => write!(f, "pimdir"),
-            #[cfg(feature = "vdir")]
-            Self::Vdir => write!(f, "vdir"),
-        }
+        f.write_str(self.name())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::backend::*;
 
     #[test]
-    #[cfg_attr(
-        not(any(
-            feature = "vdir",
-            feature = "caldav",
-            feature = "jmap",
-            feature = "pimdir",
-            feature = "gcal",
-            feature = "msgraph"
-        )),
-        allow(clippy::single_element_loop)
-    )]
     fn every_named_backend_round_trips_through_its_wire_spelling() {
-        for backend in [
-            Backend::Auto,
-            #[cfg(feature = "caldav")]
-            Backend::Caldav,
-            #[cfg(feature = "gcal")]
-            Backend::Gcal,
-            #[cfg(feature = "jmap")]
-            Backend::Jmap,
-            #[cfg(feature = "msgraph")]
-            Backend::Msgraph,
-            #[cfg(feature = "pimdir")]
-            Backend::Pimdir,
-            #[cfg(feature = "vdir")]
-            Backend::Vdir,
-        ] {
+        for backend in [&[Backend::Auto], Backend::COMPILED].concat() {
             let spelling = backend.to_string();
             assert_eq!(Backend::from_str(&spelling).unwrap(), backend);
         }
     }
 
     #[test]
-    fn auto_allows_every_arm_and_a_named_backend_allows_only_its_own() {
-        #[cfg(feature = "vdir")]
-        {
-            assert!(Backend::Auto.allows_vdir());
-            assert!(Backend::Vdir.allows_vdir());
-            #[cfg(feature = "caldav")]
-            assert!(!Backend::Vdir.allows_caldav());
+    fn auto_allows_every_backend_and_a_named_one_its_own_alone() {
+        for (i, backend) in Backend::COMPILED.iter().enumerate() {
+            assert!(Backend::Auto.allows(*backend));
+
+            for (j, other) in Backend::COMPILED.iter().enumerate() {
+                assert_eq!(backend.allows(*other), i == j, "{backend} {other}");
+            }
         }
 
         assert!(Backend::from_str("nonsense").is_err());
@@ -212,15 +227,15 @@ mod tests {
     /// it back, whichever it is.
     #[test]
     fn a_backend_left_out_names_its_feature() {
-        for backend in ALL {
+        for backend in NAMES {
             match Backend::from_str(backend) {
                 Ok(parsed) => assert_eq!(parsed.to_string(), backend),
-                Err(err) => assert_eq!(err.to_string(), not_built(backend)),
+                Err(err) => assert_eq!(err.to_string(), not_built(backend).to_string()),
             }
         }
 
         assert_eq!(
-            not_built("gcal"),
+            not_built("gcal").to_string(),
             "This build leaves out the `gcal` backend, rebuild with `--features gcal`"
         );
     }

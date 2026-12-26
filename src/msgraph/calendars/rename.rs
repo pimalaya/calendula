@@ -4,7 +4,9 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_msgraph::v1::{field::MsgraphField, rest::users::calendars::MsgraphCalendar};
+use io_msgraph::v1::{
+    client::MsgraphRun, field::MsgraphField, rest::users::calendars::MsgraphCalendar,
+};
 use pimalaya_cli::printer::Printer;
 
 use crate::msgraph::{
@@ -26,13 +28,14 @@ pub struct MsgraphCalendarRenameCommand {
 }
 
 impl MsgraphCalendarRenameCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: MsgraphClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: MsgraphClient) -> Result<()> {
         let calendar = MsgraphCalendar {
             name: MsgraphField::Set(self.name),
             ..Default::default()
         };
         let updated = client
-            .calendar_update(&self.calendar_id, &calendar)
+            .app
+            .msgraph_calendar_update(client.session, &self.calendar_id, &calendar)
             .map_err(calendar_refusal)?
             .response;
 

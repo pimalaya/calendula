@@ -4,10 +4,11 @@
 //! index plus content-addressed blobs, that a sync engine fills rather
 //! than a live server.
 //!
-//! Reads project the store's items through [`PimdirReader`], which
-//! takes no lock: an item whose body is not local lists from its
-//! summary and reads as "body not fetched", the cue to sync. It also
-//! overlays the queue (pimdir STORAGE §15.4), so a staged change shows.
+//! Here are the `pimdir` commands, over the session of the account's
+//! pimdir backend; the unified ones run on io-pimdir's PIM backend. Reads
+//! take no lock: an item whose body is not local lists from its summary
+//! and reads as "body not fetched", the cue to sync. They also overlay the
+//! queue (pimdir STORAGE §15.4), so a staged change shows.
 //!
 //! Writes are staged as queue actions for the store's owner to apply
 //! and push. A staged creation shows in no listing, having no public id
@@ -22,12 +23,11 @@
 //! collections its source does not have.
 //!
 //! [pimdir]: https://github.com/pimalaya/pimdir
-//! [`PimdirReader`]: io_pimdir::client::reader::PimdirReader
 
-pub mod backend;
 pub mod cli;
 pub mod client;
 pub mod count;
+pub mod error;
 pub mod index;
 pub mod intent;
 pub mod queue;

@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use io_msgraph::v1::rest::users::events::list::MsgraphEventsListParams;
+use io_msgraph::v1::{client::MsgraphRun, rest::users::events::list::MsgraphEventListParams};
 use pimalaya_cli::{clap::args::PageTokenArg, printer::Printer};
 
 use crate::msgraph::{
@@ -48,11 +48,13 @@ pub struct MsgraphEventListCommand {
 }
 
 impl MsgraphEventListCommand {
-    pub fn execute(self, printer: &mut impl Printer, mut client: MsgraphClient) -> Result<()> {
+    pub fn execute(self, printer: &mut impl Printer, client: MsgraphClient) -> Result<()> {
         let page = match &self.page_token.token {
-            Some(link) => client.events_list_from_link(link)?,
+            Some(link) => client
+                .app
+                .msgraph_event_list_from_link(client.session, link)?,
             None => {
-                let params = MsgraphEventsListParams {
+                let params = MsgraphEventListParams {
                     top: self.top,
                     select: self.select.as_deref(),
                     filter: self.filter.as_deref(),
@@ -60,15 +62,13 @@ impl MsgraphEventListCommand {
                 };
 
                 client
-                    .events_list(self.calendar.as_deref(), &params)
+                    .app
+                    .msgraph_event_list(client.session, self.calendar.as_deref(), &params)
                     .map_err(calendar_refusal)?
             }
         }
         .response;
 
-        printer.out(MsgraphEventsOutput {
-            events: page.value,
-            next_page: page.next_link,
-        })
+        printer.out(MsgraphEventsOutput::from(page))
     }
 }
