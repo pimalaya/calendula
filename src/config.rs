@@ -725,7 +725,10 @@ mod tests {
 
     /// A `-c` path that is not UTF-8 reaches the filesystem as spelled,
     /// never through lossy text.
-    #[cfg(unix)]
+    ///
+    /// Not on Apple systems: APFS refuses a file name that is not UTF-8
+    /// (`EILSEQ`), so no such file can be made there.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     #[test]
     fn a_configuration_path_that_is_not_utf8_loads() {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
