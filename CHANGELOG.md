@@ -48,6 +48,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Fixed a connection taking its proxy from the environment skipping a first proxy variable (`all_proxy` before `https_proxy`, lowercase before uppercase) that is not a proxy URL, going on to the next variable and finally connecting directly: the connection now fails naming the variable.
 - Fixed proxy credentials that could never authenticate being sent anyway, a SOCKS5 username without a password sending an empty password: they are now refused before connecting.
 - Fixed a series counting its occurrences far (`RRULE:FREQ=SECONDLY;COUNT=2000000000`) holding every listing with a range for a minute or more: it is walked up to the step limit of any series, then left out of the range.
+- Fixed an event removing its own every occurrence (`RRULE:FREQ=MINUTELY` beside `EXRULE:FREQ=MINUTELY`) holding every listing with a range for ever, and one of a long description recurring every minute taking all the memory. A series is now walked up to the end of the range, within a limit of work rather than of occurrences, and a warning in the logs names the item it cut.
 
 ## [1.0.0] - 2026-11-26
 

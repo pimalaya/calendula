@@ -20,7 +20,11 @@
 //! instance identity a `RECURRENCE-ID` would carry, spelled as the
 //! series' `DTSTART` is (a date, a local time, or a `Z` time).
 
-use std::collections::BTreeSet;
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 use ical::{
     component::{IcalComponent, IcalComponentKind, IcalComponentName},
@@ -32,7 +36,7 @@ use ical::{
         set::{IcalRecurOverride, IcalRecurSet},
     },
     tree::{cst::IcalCst, error::IcalParseError},
-    tz::{IcalTz, IcalTzOffset},
+    tz::{IcalTz, IcalTzOffset, IcalTzTransitions},
     tzdb,
     value::IcalValue,
 };
@@ -41,16 +45,24 @@ use jiff::{
     civil::DateTime,
     tz::{Offset, TimeZone},
 };
+use log::warn;
 
 use crate::shared::{
     event::{Event, EventAlarm, EventAttendee, EventPerson},
     item::{CalendarItem, CalendarTimeRange},
 };
 
-/// How many instances a walk visits at most, whatever its window: a
-/// `SECONDLY` rule from 1970 must not stall a listing, nor one bounded by
+/// What walking the series of one item takes at most, in ical-rs's steps, a
+/// third of a second or so: a rule recurring every second must not stall a
+/// listing, nor one removing its own every instance, nor one bounded by
 /// `COUNT`, walked from its start since it cannot jump to the window.
-const MAX_STEPS: usize = 200_000;
+///
+/// An ordinary series takes a dozen steps an instance.
+const STEPS: u64 = 10_000_000;
+
+/// What an occurrence listed costs in those steps, beside a step every 16
+/// bytes of the texts it copies: what bounds the memory of a listing.
+const LISTED_STEPS: u64 = 50;
 
 /// How far past a window's end an instance identity may sit and still
 /// start inside it: a whole day of offsets either way.
@@ -134,13 +146,20 @@ fn expanded<'a>(
     let window = range.map(Window::of).unwrap_or_default();
 
     let mut events: Vec<(i64, Event)> = Vec::new();
+    let mut steps = STEPS;
 
     for group in groups(ical) {
-        for (_, event, at) in context.walk(&item.id, &group, window.floor(), window.bound()) {
+        let (floor, bound) = (window.floor(), window.bound());
+        for (_, event, at) in context.walk(&item.id, &group, floor, bound, &mut steps) {
             if window.overlaps(&event) {
                 events.push((at, event));
             }
         }
+    }
+
+    if steps == 0 {
+        let id = &item.id;
+        warn!("item {id} takes too much work, some of its occurrences are left out");
     }
 
     events.sort_by_key(|(at, _)| *at);
@@ -154,10 +173,11 @@ pub fn occurrence(item: &CalendarItem, recurrence_id: &str) -> Option<Event> {
     let cst = IcalCst::parse(&item.contents).ok()?;
     let ical = cst.decode();
     let context = Context::new(&ical);
+    let mut steps = STEPS;
 
     groups(&ical).iter().find_map(|group| {
         context
-            .walk(&item.id, group, Some(wanted), Some(wanted))
+            .walk(&item.id, group, Some(wanted), Some(wanted), &mut steps)
             .into_iter()
             .find(|(id, ..)| *id == Some(wanted))
             .map(|(_, event, _)| event)
@@ -222,6 +242,10 @@ fn vevents<'a>(ical: &'a Ical<'a>) -> impl Iterator<Item = &'a IcalComponent<'a>
 struct Context<'a> {
     ical: &'a Ical<'a>,
     local: TimeZone,
+    /// The calendar's own zones by `TZID`, once one is asked for.
+    defined: OnceCell<BTreeMap<String, IcalTz>>,
+    /// The zone of each `TZID` read so far, `None` when nothing defines it.
+    zones: RefCell<BTreeMap<String, Option<Zone>>>,
 }
 
 /// A zone a time is read in.
@@ -231,8 +255,9 @@ enum Zone {
     Utc,
     /// A zone the time-zone database resolves, or the local one.
     Named(TimeZone),
-    /// A zone only the calendar defines.
-    Defined(IcalTz),
+    /// A zone only the calendar defines, its transitions held from one time
+    /// to the next.
+    Defined(Rc<RefCell<IcalTzTransitions>>),
 }
 
 /// A time property, decoded.
@@ -405,7 +430,44 @@ impl<'a> Context<'a> {
         Self {
             ical,
             local: TimeZone::try_system().unwrap_or(TimeZone::UTC),
+            defined: OnceCell::new(),
+            zones: RefCell::default(),
         }
+    }
+
+    /// The zone the calendar defines under `tzid`, if its definition states
+    /// an offset.
+    ///
+    /// A `VTIMEZONE` with no `STANDARD` nor `DAYLIGHT` (RFC 5545 3.6.5 owes
+    /// one) defines nothing: read as one, it would place every time in UTC.
+    fn defined(&self, tzid: &str) -> Option<&IcalTz> {
+        let zones = self.defined.get_or_init(|| {
+            let mut zones = BTreeMap::new();
+            for zone in IcalTz::of_components(&self.ical.components) {
+                zones.entry(zone.id.clone()).or_insert(zone);
+            }
+            zones
+        });
+
+        zones.get(tzid).filter(|zone| !zone.observances.is_empty())
+    }
+
+    /// The zone a `TZID` names, the time-zone database's before the
+    /// calendar's own, `None` when neither has it.
+    fn named(&self, tzid: &str) -> Option<Zone> {
+        if let Some(zone) = self.zones.borrow().get(tzid) {
+            return zone.clone();
+        }
+
+        let zone = named_zone(tzid).map(Zone::Named).or_else(|| {
+            let zone = IcalTzTransitions::of_zone(self.defined(tzid)?.clone());
+            Some(Zone::Defined(Rc::new(RefCell::new(zone))))
+        });
+        self.zones
+            .borrow_mut()
+            .insert(tzid.to_owned(), zone.clone());
+
+        zone
     }
 
     /// The zone a time is read in.
@@ -414,27 +476,15 @@ impl<'a> Context<'a> {
             return Zone::Utc;
         }
 
-        let Some(tzid) = &stamp.tzid else {
-            return Zone::Named(self.local.clone());
-        };
-
-        if let Some(zone) = named_zone(tzid) {
-            return Zone::Named(zone);
-        }
-
-        match defined_zone(self.ical, tzid) {
-            Some(zone) => Zone::Defined(zone),
-            None => Zone::Named(self.local.clone()),
-        }
+        let zone = stamp.tzid.as_deref().and_then(|tzid| self.named(tzid));
+        zone.unwrap_or_else(|| Zone::Named(self.local.clone()))
     }
 
     /// Whether a time names a `TZID` nothing defines, and so is read in
     /// the local zone rather than its own.
     fn assumed(&self, stamp: &Stamp) -> bool {
         match &stamp.tzid {
-            Some(tzid) if !stamp.utc && !stamp.date => {
-                named_zone(tzid).is_none() && defined_zone(self.ical, tzid).is_none()
-            }
+            Some(tzid) if !stamp.utc && !stamp.date => self.named(tzid).is_none(),
             _ => false,
         }
     }
@@ -500,7 +550,7 @@ impl<'a> Context<'a> {
                     .tzid
                     .clone()
                     .or_else(|| zone.iana_name().map(ToOwned::to_owned)),
-                Zone::Defined(zone) => Some(zone.id),
+                Zone::Defined(zone) => Some(zone.borrow().zone().id.clone()),
             },
         }
     }
@@ -509,14 +559,16 @@ impl<'a> Context<'a> {
     /// the identity `None` for an event that does not recur.
     ///
     /// Starts at the first instance whose identity, its length added, may
-    /// reach `floor`, stops at the first whose identity passes `bound`,
-    /// and still yields an override moved into reach from either side.
+    /// reach `floor`, stops at the first whose identity passes `bound` or
+    /// once no step is left, and still yields an override moved into reach
+    /// from either side.
     fn walk(
         &self,
         item_id: &str,
         group: &Group<'_>,
         floor: Option<IcalRecurDateTime>,
         bound: Option<IcalRecurDateTime>,
+        steps: &mut u64,
     ) -> Vec<(Option<IcalRecurDateTime>, Event, i64)> {
         let mut out = Vec::new();
 
@@ -539,19 +591,21 @@ impl<'a> Context<'a> {
             return out;
         };
 
+        let mut named = Vec::new();
         for component in &group.overrides {
-            set.with_override_in(component, &zones);
+            let over = IcalRecurOverride::of_component(component, &set.zone, &zones);
+            if let Some(id) = override_id(component, over.as_ref()) {
+                named.push((id, *component));
+            }
+            set.overrides.extend(over);
         }
+        set.overrides.sort_by_key(|over| over.id);
+
+        let overriding: BTreeMap<_, _> = named.iter().rev().copied().collect();
 
         let span = Span::of(self, master, &start);
-        let filter = match self.zone(&start) {
-            Zone::Defined(zone) => Some(zone),
-            _ => start
-                .tzid
-                .as_deref()
-                .and_then(|tzid| defined_zone(self.ical, tzid)),
-        };
-        let mut walk = match &filter {
+        let own = start.tzid.as_deref();
+        let mut walk = match own.and_then(|tzid| self.defined(tzid)) {
             Some(zone) => set.expand_in_zone(zone),
             None => set.expand(),
         };
@@ -567,9 +621,12 @@ impl<'a> Context<'a> {
         if let Some(floor) = floor.filter(|_| jumps) {
             walk.skip_to(floor);
         }
+        if let Some(bound) = bound {
+            walk.stop_after(bound);
+        }
 
         let mut seen = BTreeSet::new();
-        for occurrence in walk.take(MAX_STEPS) {
+        while let Some(occurrence) = walk.next_within(steps) {
             if bound.is_some_and(|bound| occurrence.id > bound) {
                 break;
             }
@@ -579,9 +636,8 @@ impl<'a> Context<'a> {
             seen.insert(occurrence.id);
 
             let recurrence_id = wire(occurrence.id, start.date, start.utc);
-            let event = match occurrence.over.and_then(|index| {
-                overriding(&group.overrides, set.overrides[index].id, &set, &zones)
-            }) {
+            let over = occurrence.over.map(|index| set.overrides[index].id);
+            let event = match over.and_then(|id| overriding.get(&id)) {
                 Some(component) => {
                     let mut event = self.lone(item_id, component);
                     event.recurrence_id = Some(recurrence_id);
@@ -593,6 +649,9 @@ impl<'a> Context<'a> {
                 }
             };
 
+            let texts = texts(&event) as u64;
+            *steps = steps.saturating_sub(LISTED_STEPS + texts / 16);
+
             let at = event.start_secs.unwrap_or_default();
             out.push((Some(occurrence.id), event, at));
         }
@@ -600,10 +659,7 @@ impl<'a> Context<'a> {
         // NOTE: the walk runs in identity order, so an override moved
         // into the window from an identity past the bound was never
         // reached; it is still an occurrence of the series.
-        for component in &group.overrides {
-            let Some(id) = override_id(component, &set, &zones) else {
-                continue;
-            };
+        for (id, component) in named {
             if seen.contains(&id) || set.exdates.binary_search(&id).is_ok() {
                 continue;
             }
@@ -626,6 +682,7 @@ impl<'a> Context<'a> {
     /// One nobody defines is the local zone, under the same `TZID`.
     fn zones(&self, group: &Group<'_>, anchor: i64) -> Vec<IcalTz> {
         let mut zones: Vec<IcalTz> = Vec::new();
+        let mut seen = BTreeSet::new();
 
         let tzids = group
             .master
@@ -639,14 +696,14 @@ impl<'a> Context<'a> {
             });
 
         for tzid in tzids {
-            if zones.iter().any(|zone| zone.id == tzid) {
+            if !seen.insert(tzid) {
                 continue;
             }
 
-            let zone = match (named_zone(tzid), defined_zone(self.ical, tzid)) {
-                (Some(zone), _) => database_zone(&zone, anchor),
-                (None, Some(zone)) => Some(zone),
-                (None, None) => database_zone(&self.local, anchor),
+            let zone = match self.named(tzid) {
+                Some(Zone::Named(zone)) => database_zone(&zone, anchor),
+                Some(Zone::Defined(zone)) => Some(zone.borrow().zone().clone()),
+                Some(Zone::Utc) | None => database_zone(&self.local, anchor),
             };
 
             if let Some(mut zone) = zone {
@@ -729,19 +786,6 @@ impl<'a> Context<'a> {
     }
 }
 
-/// The component among `overrides` whose `RECURRENCE-ID` names `id`.
-fn overriding<'a>(
-    overrides: &[&'a IcalComponent<'a>],
-    id: IcalRecurDateTime,
-    set: &IcalRecurSet,
-    zones: &[IcalTz],
-) -> Option<&'a IcalComponent<'a>> {
-    overrides
-        .iter()
-        .copied()
-        .find(|component| override_id(component, set, zones) == Some(id))
-}
-
 /// The instance an override's `RECURRENCE-ID` names, told on the series'
 /// clock.
 ///
@@ -749,21 +793,40 @@ fn overriding<'a>(
 /// identity is read as written.
 fn override_id(
     component: &IcalComponent<'_>,
-    set: &IcalRecurSet,
-    zones: &[IcalTz],
+    over: Option<&IcalRecurOverride>,
 ) -> Option<IcalRecurDateTime> {
-    IcalRecurOverride::of_component(component, &set.zone, zones)
-        .map(|over| over.id)
+    over.map(|over| over.id)
         .or_else(|| prop(component, IcalPropKind::RecurrenceId).and_then(civil_of))
 }
 
-/// The zone a calendar defines under `tzid`, if its definition states an
-/// offset.
-///
-/// A `VTIMEZONE` with no `STANDARD` nor `DAYLIGHT` (RFC 5545 3.6.5 owes
-/// one) defines nothing: read as one, it would place every time in UTC.
-fn defined_zone(ical: &Ical<'_>, tzid: &str) -> Option<IcalTz> {
-    IcalTz::of_calendar(ical, tzid).filter(|zone| !zone.observances.is_empty())
+/// The bytes of the texts an event copies from its component.
+fn texts(event: &Event) -> usize {
+    let own = [
+        &event.uid,
+        &event.summary,
+        &event.description,
+        &event.location,
+        &event.status,
+        &event.transparency,
+        &event.busy_status,
+        &event.online_meeting_url,
+    ];
+    let people = event.attendees.iter().map(|attendee| {
+        let name = attendee.name.as_ref().map_or(0, String::len);
+        let role = attendee.role.len() + attendee.cutype.len() + attendee.partstat.len();
+        size_of::<EventAttendee>() + attendee.email.len() + name + role
+    });
+    let alarms = event.alarms.iter().map(|alarm| {
+        let texts = [&alarm.action, &alarm.trigger].into_iter().flatten();
+        size_of::<EventAlarm>() + texts.map(String::len).sum::<usize>()
+    });
+    let organizer = event.organizer.iter().map(|person| {
+        let name = person.name.as_ref().map_or(0, String::len);
+        person.email.len() + name
+    });
+
+    own.into_iter().flatten().map(String::len).sum::<usize>()
+        + people.chain(alarms).chain(organizer).sum::<usize>()
 }
 
 /// The zone the time-zone database answers to `tzid`.
@@ -807,7 +870,7 @@ fn resolve(zone: &Zone, civil: IcalRecurDateTime) -> Option<(i64, i32)> {
         }
         Zone::Defined(zone) => {
             let local = civil.seconds();
-            match zone.resolve(civil) {
+            match zone.borrow_mut().resolve(civil) {
                 IcalTzOffset::One(offset) => Some((local - i64::from(offset), offset)),
                 IcalTzOffset::Gap { before, after } => Some((local - i64::from(before), after)),
                 IcalTzOffset::Fold { earlier, .. } => Some((local - i64::from(earlier), earlier)),
@@ -1238,6 +1301,42 @@ mod tests {
 
         assert_eq!(events.len(), 24 * 60);
         assert_eq!(events[0].start.as_deref(), Some("2026-06-01T00:00:00Z"));
+    }
+
+    /// No occurrence to count: the walk ends with the window rather than
+    /// looking for one up to the year 9999.
+    #[test]
+    fn a_series_removing_its_every_instance_holds_no_listing() {
+        let props = [
+            "UID:tick@example.org",
+            "DTSTART:20260101T000000Z",
+            "DURATION:PT1S",
+            "RRULE:FREQ=MINUTELY",
+            "EXRULE:FREQ=MINUTELY",
+        ];
+        let item = item("", &vevent(&props));
+
+        let events = overlapping(&item, Some(&days("2026-06-01", "2026-06-01")));
+        assert!(events.is_empty());
+        assert!(occurrence(&item, "20260601T000000Z").is_none());
+    }
+
+    /// The texts each occurrence copies are paid for, so a long one listed
+    /// every minute fills no memory.
+    #[test]
+    fn a_long_text_recurring_every_minute_lists_few_occurrences() {
+        let description = format!("DESCRIPTION:{}", "x".repeat(200_000));
+        let props = [
+            "UID:tick@example.org",
+            "DTSTART:20260601T000000Z",
+            "DURATION:PT1S",
+            "RRULE:FREQ=MINUTELY",
+            &description,
+        ];
+        let item = item("", &vevent(&props));
+
+        let events = overlapping(&item, Some(&days("2026-06-01", "2026-06-01")));
+        assert!((1..1_000).contains(&events.len()), "{}", events.len());
     }
 
     /// A `COUNT` is walked from the series' start: one past the step cap

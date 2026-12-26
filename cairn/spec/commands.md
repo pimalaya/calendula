@@ -228,13 +228,23 @@ A crossed pair SHALL be rejected by name. A range SHALL lift the default page-si
 A backend filtering locally (vdir, msgraph, pimdir) SHALL keep an item when one of its events starts in the window or one of its occurrences overlaps it. An undownloaded pimdir series the summary says recurs SHALL pass from its `DTSTART` to its `UNTIL`.
 
 ### Requirement: A window expands recurring events
-With a window, `event list` SHALL list every occurrence overlapping it rather than every VEVENT: the recurrence set of each `UID` (`DTSTART`, `RRULE`, `RDATE`, minus `EXDATE`, with its `RECURRENCE-ID` overrides) walked by ical-rs, an override standing in for the instance it names, and one moved into the window from an identity past it still listed. An override travelling without its series lists on its own. A series SHALL be walked over at most 200 000 occurrences, those a `COUNT` has it count before the window included, and lists none past them: one event a stranger sends holds no listing.
+With a window, `event list` SHALL list every occurrence overlapping it rather than every VEVENT: the recurrence set of each `UID` (`DTSTART`, `RRULE`, `RDATE`, minus `EXDATE`, with its `RECURRENCE-ID` overrides) walked by ical-rs, an override standing in for the instance it names, and one moved into the window from an identity past it still listed. An override travelling without its series lists on its own. The series of one item SHALL be walked up to the window's end at the furthest, within ten million of ical-rs's steps between them, a third of a second or so: an instance counted before the window for a `COUNT`, one an `EXRULE` removes and the texts each listed occurrence copies all take some. Once none is left the occurrences not reached are left out and a warning in the logs names the item: one event a stranger sends holds no listing. An ordinary series takes a dozen steps an instance.
 
 A `UNTIL`, an `EXDATE`, an `RDATE` or a `RECURRENCE-ID` written on another clock than the series' `DTSTART` (UTC beside a zoned start, as RFC 5545 3.3.10 requires of `UNTIL`) SHALL be told on the `DTSTART`'s clock before it bounds, removes, adds or overrides an instance, through the zone each `TZID` resolves to.
 
 An occurrence SHALL carry the item `id` and its `recurrenceId`, the instance identity spelled as the series' `DTSTART` (a date, a local time, or a `Z` time), which `event read -r` takes back. Occurrences SHALL list in start order. A timed occurrence overlaps when it starts before the window's end and ends after its start (a zero-length one when it starts inside); a whole-day one compares by date. A window open on its end SHALL reach a year past its start.
 
 Without a window the listing SHALL be the raw one, in the order the backend returns the items, a series once at its first start; it SHALL NOT be sorted by start, since only the first page the backend returns would be, which reads like an agenda without being one. The help SHALL point to `--from` (or `event agenda`) for what is coming.
+
+#### Scenario: Every occurrence removed
+- GIVEN an event of `RRULE:FREQ=MINUTELY` beside `EXRULE:FREQ=MINUTELY`
+- WHEN a window past its start is listed
+- THEN the other events are listed at once, and none of its own
+
+#### Scenario: A long text recurring every minute
+- GIVEN an event of `RRULE:FREQ=MINUTELY` with a description of 200 kB
+- WHEN a day of it is listed
+- THEN fewer than a thousand of its 1440 occurrences are, and a warning names its item
 
 ### Requirement: Times resolve to instants
 A time SHALL resolve through its `TZID` as the time-zone database names it (a writer's path prefix or a leading slash tolerated), else through the calendar's `VTIMEZONE` of that `TZID` when it states at least one observance, else in the local zone, as a floating time does; a `Z` time is UTC. A local time a transition skips SHALL read with the offset before the gap, one it repeats as its first occurrence (RFC 5545 3.3.5).
